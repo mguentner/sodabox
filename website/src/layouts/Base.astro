@@ -10,8 +10,8 @@ interface Props {
 }
 
 const { title } = Astro.props;
-const fullTitle = title ? `${title} · sodabox` : "sodabox";
 const description = "microVMs for agents, analyses and experiments powered by NixOS";
+const fullTitle = title ? `sodabox · ${title}` : `sodabox · ${description}`;
 // link preview (og:/twitter:)
 const previewUrl = new URL(preview.src, Astro.site).href;
 const pageUrl = new URL(Astro.url.pathname, Astro.site).href;
