@@ -10,8 +10,9 @@ interface Props {
 }
 
 const { title } = Astro.props;
-const description = "microVMs for agents powered by NixOS";
-const fullTitle = title ? `sodabox · ${title}` : `sodabox · ${description}`;
+const description = "Create microVMs with egress control for your agents, analyses and experiments powered by NixOS and cloud-hypervisor.";
+const descriptionShort = "microVMs for agents powered by NixOS";
+const fullTitle = title ? `sodabox · ${title}` : `sodabox · ${descriptionShort}`;
 // link preview (og:/twitter:)
 const previewUrl = new URL(preview.src, Astro.site).href;
 const pageUrl = new URL(Astro.url.pathname, Astro.site).href;
