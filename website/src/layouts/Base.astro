@@ -3,12 +3,18 @@
 import "../styles/global.css";
 import ThemeSwitcher from "../components/ThemeSwitcher.astro";
 import favicon from "../assets/favicon.png";
+import preview from "../assets/preview.png";
 
 interface Props {
   title?: string;
 }
 
 const { title } = Astro.props;
+const fullTitle = title ? `${title} · sodabox` : "sodabox";
+const description = "microVMs for agents, analyses and experiments powered by NixOS";
+// link preview (og:/twitter:)
+const previewUrl = new URL(preview.src, Astro.site).href;
+const pageUrl = new URL(Astro.url.pathname, Astro.site).href;
 const repo = "https://github.com/mguentner/sodabox";
 const home = import.meta.env.BASE_URL;
 // on the landing page tabs scroll in place, elsewhere they link back to it
@@ -29,10 +35,22 @@ const tabs = [
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="description" content="microVMs for agents, analyses and experiments powered by NixOS" />
+    <meta name="description" content={description} />
     <meta name="generator" content={Astro.generator} />
     <link rel="icon" type="image/png" href={favicon.src} />
-    <title>{title ? `${title} · sodabox` : "sodabox"}</title>
+    <link rel="canonical" href={pageUrl} />
+    <title>{fullTitle}</title>
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="sodabox" />
+    <meta property="og:title" content={fullTitle} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={pageUrl} />
+    <meta property="og:image" content={previewUrl} />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content={String(preview.width)} />
+    <meta property="og:image:height" content={String(preview.height)} />
+    <meta property="og:image:alt" content="sodabox" />
+    <meta name="twitter:card" content="summary_large_image" />
     <script is:inline>
       // apply a stored theme before first paint (see ThemeSwitcher.astro)
       try {
