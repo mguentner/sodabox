@@ -1015,6 +1015,40 @@ mod tests {
         ));
     }
 
+    /// Looking up the same name again refreshes its permit rather than adding
+    /// another, so repeat lookups never fill the entry cap and keep their answers.
+    #[tokio::test]
+    async fn repeated_lookups_keep_answering_under_the_entry_cap() {
+        let upstream = spawn_fake_upstream(Ipv4Addr::new(198, 51, 100, 5), 300).await;
+        let pol = VmPolicy {
+            rules: vec![Rule::Domain {
+                name: "allowed.test".into(),
+                scope: DomainScope::Subdomains,
+                ports: None,
+                proto: None,
+            }],
+            limits: Limits {
+                max_ephemeral_entries: 8,
+                ..Default::default()
+            },
+            ..VmPolicy::default()
+        };
+        let al = shared(Allowlist::from_policy(&pol).unwrap());
+        let r = FilteringResolver::new(&pol, al.clone(), vec![upstream]).unwrap();
+
+        for id in 0..10u16 {
+            let q =
+                wire::parse_query(&wire::build_query(id, "allowed.test", TYPE_A).unwrap()).unwrap();
+            let Response::Packet(p) = r.handle(q, "127.0.0.1:1".parse().unwrap()).await else {
+                panic!("expected a reply");
+            };
+            let parsed = wire::parse_response(&p).unwrap();
+            assert_eq!(parsed.rcode, RCODE_NOERROR);
+            assert_eq!(parsed.answers.len(), 1, "lookup {id}");
+        }
+        assert_eq!(al.read().unwrap().ephemeral_len(), 1);
+    }
+
     #[tokio::test]
     async fn refused_query_emits_a_refused_event() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

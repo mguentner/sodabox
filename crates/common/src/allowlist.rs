@@ -11,6 +11,7 @@
 //! No external crates: CIDR and port-range parsing are done in-house so the
 //! policy path has no third-party attack surface.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -27,7 +28,7 @@ pub fn shared(allowlist: Allowlist) -> SharedAllowlist {
 }
 
 /// Transport protocol of the intercepted connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Proto {
     Tcp,
     Udp,
@@ -112,7 +113,7 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 }
 
 /// A set of TCP/UDP ports: `None` means "any port".
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PortSpec {
     /// Inclusive ranges; empty vec with `any=false` matches nothing.
     ranges: Vec<(u16, u16)>,
@@ -284,11 +285,40 @@ pub struct EphemeralEntry {
 }
 
 impl EphemeralEntry {
+    fn into_parts(self) -> (EphemeralKey, Instant) {
+        let key = EphemeralKey {
+            ip: self.ip,
+            domain: self.domain,
+            proto: self.proto,
+            ports: self.ports,
+        };
+        (key, self.expiry)
+    }
+}
+
+/// What an ephemeral permit allows; its expiry is the value in the ephemeral
+/// map, so admitting the same permit again refreshes it instead of adding a
+/// duplicate.
+///
+/// Field order is the sort order: the entries for one address sit together,
+/// ordered by domain, so when several domains admit an address `evaluate`
+/// reports the alphabetically first of those that match.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EphemeralKey {
+    ip: IpAddr,
+    /// The domain whose resolution admitted this IP (for events).
+    domain: String,
+    proto: Option<Proto>,
+    ports: PortSpec,
+}
+
+impl EphemeralKey {
     /// Estimated in-memory footprint of this entry, for the total-size
-    /// anti-abuse cap: the fixed struct plus its heap-allocated
+    /// anti-abuse cap: the fixed key and expiry plus the key's heap-allocated
     /// parts (the `domain` string and the port ranges).
     fn heap_size(&self) -> usize {
-        std::mem::size_of::<EphemeralEntry>()
+        std::mem::size_of::<EphemeralKey>()
+            + std::mem::size_of::<Instant>()
             + self.domain.len()
             + self.ports.ranges.len() * std::mem::size_of::<(u16, u16)>()
     }
@@ -301,7 +331,7 @@ impl EphemeralEntry {
 pub struct Allowlist {
     version: u32,
     static_rules: Vec<StaticRule>,
-    ephemeral: Vec<EphemeralEntry>,
+    ephemeral: BTreeMap<EphemeralKey, Instant>,
 }
 
 impl Allowlist {
@@ -323,7 +353,7 @@ impl Allowlist {
         Ok(Allowlist {
             version: policy.version,
             static_rules,
-            ephemeral: Vec::new(),
+            ephemeral: BTreeMap::new(),
         })
     }
 
@@ -363,7 +393,7 @@ impl Allowlist {
         self.static_rules = rebuilt.static_rules;
         self.version = rebuilt.version;
         self.ephemeral
-            .retain(|e| live_domains.contains(e.domain.as_str()));
+            .retain(|k, _| live_domains.contains(k.domain.as_str()));
         Ok(())
     }
 
@@ -373,7 +403,9 @@ impl Allowlist {
     ///
     /// [`try_insert_ephemeral`]: Allowlist::try_insert_ephemeral
     pub fn insert_ephemeral(&mut self, entry: EphemeralEntry) {
-        self.ephemeral.push(entry);
+        let (key, expiry) = entry.into_parts();
+        let e = self.ephemeral.entry(key).or_insert(expiry);
+        *e = (*e).max(expiry);
     }
 
     /// Admit an ephemeral permit, enforcing the per-VM anti-abuse caps:
@@ -382,24 +414,33 @@ impl Allowlist {
     /// size). Returns `true` if admitted, `false` if a cap would be exceeded — in
     /// which case the entry is dropped and that IP simply stays deny-by-default.
     ///
+    /// A permit already in the set is refreshed instead: its expiry moves to the
+    /// later of the two, and the caps don't apply since nothing is added. Repeat
+    /// lookups of a name therefore never fill the set.
+    ///
     /// The caller should [`prune_expired`] first so expired entries don't count
     /// against a live spray.
     ///
     /// [`prune_expired`]: Allowlist::prune_expired
     pub fn try_insert_ephemeral(&mut self, entry: EphemeralEntry, limits: &Limits) -> bool {
+        let (key, expiry) = entry.into_parts();
+        if let Some(e) = self.ephemeral.get_mut(&key) {
+            *e = (*e).max(expiry);
+            return true;
+        }
         if self.ephemeral.len() >= limits.max_ephemeral_entries as usize {
             return false;
         }
-        if self.ephemeral_bytes() + entry.heap_size() > limits.max_ephemeral_bytes as usize {
+        if self.ephemeral_bytes() + key.heap_size() > limits.max_ephemeral_bytes as usize {
             return false;
         }
-        self.ephemeral.push(entry);
+        self.ephemeral.insert(key, expiry);
         true
     }
 
     /// Drop expired ephemeral entries as of `now`.
     pub fn prune_expired(&mut self, now: Instant) {
-        self.ephemeral.retain(|e| e.expiry > now);
+        self.ephemeral.retain(|_, expiry| *expiry > now);
     }
 
     pub fn ephemeral_len(&self) -> usize {
@@ -409,7 +450,7 @@ impl Allowlist {
     /// Estimated total in-memory size of the live ephemeral set, in bytes — the
     /// quantity bounded by `max_ephemeral_bytes`.
     pub fn ephemeral_bytes(&self) -> usize {
-        self.ephemeral.iter().map(EphemeralEntry::heap_size).sum()
+        self.ephemeral.keys().map(EphemeralKey::heap_size).sum()
     }
 
     /// Decide egress for a recovered destination. Static rules are checked first
@@ -434,8 +475,8 @@ impl Allowlist {
         }
 
         // Ephemeral: any unexpired matching entry.
-        for e in &self.ephemeral {
-            if e.expiry > now
+        for (e, expiry) in &self.ephemeral {
+            if *expiry > now
                 && e.proto.map_or(true, |p| p == proto)
                 && e.ip == ip
                 && e.ports.contains(port)
@@ -631,7 +672,10 @@ mod tests {
     fn try_insert_enforces_size_cap() {
         let mut al = Allowlist::from_policy(&VmPolicy::default()).unwrap();
         // A byte cap that fits exactly one entry of this size but not a second.
-        let one = ephemeral_for("203.0.113.1", "example.com").heap_size() as u64;
+        let one = ephemeral_for("203.0.113.1", "example.com")
+            .into_parts()
+            .0
+            .heap_size() as u64;
         let lim = limits(u32::MAX, one); // size binds, count doesn't
         assert!(al.try_insert_ephemeral(ephemeral_for("203.0.113.1", "example.com"), &lim));
         assert_eq!(al.ephemeral_bytes(), one as usize);
@@ -644,6 +688,112 @@ mod tests {
         al.prune_expired(Instant::now() + Duration::from_secs(600));
         assert_eq!(al.ephemeral_bytes(), 0);
         assert!(al.try_insert_ephemeral(ephemeral_for("203.0.113.3", "example.com"), &lim));
+    }
+
+    /// Admitting a permit that is already there refreshes it: the set doesn't
+    /// grow, the expiry only moves later, and a full set still takes it.
+    #[test]
+    fn readmitting_a_permit_refreshes_it_instead_of_adding_one() {
+        let mut al = Allowlist::from_policy(&VmPolicy::default()).unwrap();
+        let lim = limits(1, u64::MAX);
+        let now = Instant::now();
+        let until = |secs| EphemeralEntry {
+            expiry: now + Duration::from_secs(secs),
+            ..ephemeral_for("203.0.113.1", "example.com")
+        };
+        let allowed_at = |al: &Allowlist, secs| {
+            al.evaluate(
+                sa("203.0.113.1:443"),
+                Proto::Tcp,
+                now + Duration::from_secs(secs),
+            )
+            .is_allow()
+        };
+
+        assert!(al.try_insert_ephemeral(until(60), &lim));
+        // The set is full now; the same permit is still taken.
+        assert!(al.try_insert_ephemeral(until(60), &lim));
+        assert_eq!(al.ephemeral_len(), 1);
+
+        // A shorter expiry doesn't cut the permit short, a longer one extends it.
+        assert!(al.try_insert_ephemeral(until(10), &lim));
+        assert!(allowed_at(&al, 59));
+        assert!(al.try_insert_ephemeral(until(120), &lim));
+        assert!(allowed_at(&al, 119));
+        assert!(!allowed_at(&al, 120));
+        al.insert_ephemeral(until(30));
+        assert!(allowed_at(&al, 119));
+        assert_eq!(al.ephemeral_len(), 1);
+        assert_eq!(al.ephemeral_bytes(), until(0).into_parts().0.heap_size());
+    }
+
+    /// Permits that differ in anything but their expiry are separate entries,
+    /// each counted against the caps.
+    #[test]
+    fn permits_differing_in_port_proto_or_domain_are_separate() {
+        let mut al = Allowlist::from_policy(&VmPolicy::default()).unwrap();
+        let lim = limits(3, u64::MAX);
+        let base = || ephemeral_for("203.0.113.1", "example.com");
+
+        assert!(al.try_insert_ephemeral(base(), &lim));
+        assert!(al.try_insert_ephemeral(
+            EphemeralEntry {
+                ports: PortSpec::parse(Some("443")).unwrap(),
+                ..base()
+            },
+            &lim
+        ));
+        assert!(al.try_insert_ephemeral(
+            EphemeralEntry {
+                proto: Some(Proto::Udp),
+                ..base()
+            },
+            &lim
+        ));
+        assert!(!al.try_insert_ephemeral(
+            EphemeralEntry {
+                domain: "example.org".into(),
+                ..base()
+            },
+            &lim
+        ));
+        assert_eq!(al.ephemeral_len(), 3);
+    }
+
+    /// When several domains admit one address, the connection is reported under
+    /// the alphabetically first domain whose permit matches it, whatever the
+    /// order of admission or the permits' proto and ports.
+    #[test]
+    fn a_shared_address_is_reported_under_the_first_matching_domain() {
+        let ip = "203.0.113.1";
+        let wide = |domain: &str| EphemeralEntry {
+            proto: None,
+            ..ephemeral_for(ip, domain)
+        };
+        let narrow = |domain: &str| EphemeralEntry {
+            ports: PortSpec::parse(Some("443")).unwrap(),
+            ..ephemeral_for(ip, domain)
+        };
+        let reported =
+            |al: &Allowlist, dst: &str, proto| match al.evaluate(sa(dst), proto, Instant::now()) {
+                Decision::AllowEphemeral { domain } => domain,
+                other => panic!("unexpected decision: {other:?}"),
+            };
+
+        for admit_b_first in [true, false] {
+            let mut al = Allowlist::from_policy(&VmPolicy::default()).unwrap();
+            if admit_b_first {
+                al.insert_ephemeral(wide("b.test"));
+                al.insert_ephemeral(narrow("a.test"));
+            } else {
+                al.insert_ephemeral(narrow("a.test"));
+                al.insert_ephemeral(wide("b.test"));
+            }
+            assert_eq!(reported(&al, "203.0.113.1:443", Proto::Tcp), "a.test");
+            // Only b.test's permit covers these.
+            assert_eq!(reported(&al, "203.0.113.1:80", Proto::Tcp), "b.test");
+            assert_eq!(reported(&al, "203.0.113.1:443", Proto::Udp), "b.test");
+        }
     }
 
     #[test]
