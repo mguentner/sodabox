@@ -266,6 +266,26 @@ fn default_max_ephemeral_bytes() -> u64 {
     1 << 20
 }
 
+impl Limits {
+    /// Reject limits that can't work: a TTL floor above the cap, or a cap that
+    /// admits nothing (a `resolve` rule is the way to resolve without access).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.ttl_floor_s > self.ttl_cap_s {
+            return Err(format!(
+                "limits: ttl_floor_s ({}) is above ttl_cap_s ({})",
+                self.ttl_floor_s, self.ttl_cap_s
+            ));
+        }
+        if self.max_ephemeral_entries == 0 {
+            return Err("limits: max_ephemeral_entries must be at least 1".into());
+        }
+        if self.max_ephemeral_bytes == 0 {
+            return Err("limits: max_ephemeral_bytes must be at least 1".into());
+        }
+        Ok(())
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -1083,6 +1103,38 @@ fn validate_domain(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_that_admit_nothing_or_invert_the_ttl_range_are_rejected() {
+        assert_eq!(Limits::default().validate(), Ok(()));
+        let with = |f: fn(&mut Limits)| {
+            let mut l = Limits::default();
+            f(&mut l);
+            l.validate()
+        };
+        assert_eq!(
+            with(|l| {
+                l.ttl_floor_s = 60;
+                l.ttl_cap_s = 60;
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            with(|l| {
+                l.ttl_floor_s = 600;
+                l.ttl_cap_s = 300;
+            }),
+            Err("limits: ttl_floor_s (600) is above ttl_cap_s (300)".into())
+        );
+        assert_eq!(
+            with(|l| l.max_ephemeral_entries = 0),
+            Err("limits: max_ephemeral_entries must be at least 1".into())
+        );
+        assert_eq!(
+            with(|l| l.max_ephemeral_bytes = 0),
+            Err("limits: max_ephemeral_bytes must be at least 1".into())
+        );
+    }
 
     #[test]
     fn add_ip_validates_and_dedups() {

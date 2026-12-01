@@ -58,7 +58,6 @@ pub struct FilteringResolver {
     domains: SharedDomainAllowlist,
     allowlist: SharedAllowlist,
     upstreams: Vec<SocketAddr>,
-    limits: Limits,
     events: Arc<dyn DnsEvents>,
     local: LocalNames,
     /// Where an undecided qname is parked for interactive approval
@@ -78,7 +77,6 @@ impl FilteringResolver {
             domains: domain::shared(DomainAllowlist::from_policy(policy)?),
             allowlist,
             upstreams,
-            limits: policy.limits.clone(),
             events: null_sink(),
             local: LocalNames::default(),
             pending: None,
@@ -122,9 +120,10 @@ impl FilteringResolver {
     }
 }
 
-/// Clamp a raw TTL to the policy floor/cap.
+/// Clamp a raw TTL to the policy floor/cap. Not `u32::clamp`: that panics on a
+/// floor above the cap, and this runs under the allowlist's write lock.
 fn clamp_ttl(ttl: u32, limits: &Limits) -> u32 {
-    ttl.clamp(limits.ttl_floor_s, limits.ttl_cap_s)
+    ttl.max(limits.ttl_floor_s).min(limits.ttl_cap_s)
 }
 
 fn parse_resolv_conf(text: &str) -> Vec<SocketAddr> {
@@ -203,12 +202,12 @@ fn rules_for(domains: &SharedDomainAllowlist, name: &str) -> Vec<DomainRule> {
 
 /// Admit `answers`' A/AAAA IPs into the ephemeral set, once per rule that admits
 /// (each with its own ports and proto), and collect the records to return to the
-/// guest. Returns the admitted answers.
+/// guest. Returns the admitted answers. The TTL bounds and caps are the
+/// allowlist's, so a pushed policy's limits apply from its next answer on.
 fn admit(
     allowlist: &SharedAllowlist,
     rules: &[DomainRule],
     answers: &[wire::Rr],
-    limits: &Limits,
 ) -> Vec<wire::Answer> {
     let now = Instant::now();
     let mut out = Vec::new();
@@ -216,6 +215,7 @@ fn admit(
     let Ok(mut al) = allowlist.write() else {
         return out;
     };
+    let limits = al.limits().clone();
     al.prune_expired(now);
     for rr in answers {
         let ip = match &rr.data {
@@ -229,14 +229,14 @@ fn admit(
                 // Pass it through in order; don't touch the ephemeral set.
                 out.push(wire::Answer {
                     name: rr.name.clone(),
-                    ttl: clamp_ttl(rr.ttl, limits),
+                    ttl: clamp_ttl(rr.ttl, &limits),
                     data: RecordData::Cname(target.clone()),
                 });
                 continue;
             }
             RData::Other(_) => continue, // types we don't interpret
         };
-        let ttl = clamp_ttl(rr.ttl, limits);
+        let ttl = clamp_ttl(rr.ttl, &limits);
         // Anti-abuse caps: admit only within the per-VM count and total-
         // size limits. Once a cap is hit, stop admitting the rest of the spray —
         // the un-admitted IPs stay deny-by-default and are not returned to the
@@ -247,16 +247,13 @@ fn admit(
         // picks its records, so the user decides on those one by one.
         let admitted = !is_public_ip(ip)
             || rules.iter().filter(|r| r.admits).all(|rule| {
-                al.try_insert_ephemeral(
-                    EphemeralEntry {
-                        ip,
-                        ports: rule.ports.clone(),
-                        proto: rule.proto,
-                        expiry: now + Duration::from_secs(ttl as u64) + TTL_GRACE,
-                        domain: rule.name.clone(),
-                    },
-                    limits,
-                )
+                al.try_insert_ephemeral(EphemeralEntry {
+                    ip,
+                    ports: rule.ports.clone(),
+                    proto: rule.proto,
+                    expiry: now + Duration::from_secs(ttl as u64) + TTL_GRACE,
+                    domain: rule.name.clone(),
+                })
             });
         if !admitted {
             break;
@@ -281,7 +278,6 @@ fn admit(
 pub fn readmit_remembered(
     allowlist: &SharedAllowlist,
     domains: &SharedDomainAllowlist,
-    limits: &Limits,
     name: &str,
     dst: SocketAddr,
     proto: Proto,
@@ -301,16 +297,13 @@ pub fn readmit_remembered(
     al.prune_expired(now);
     let mut added = false;
     for rule in covering {
-        added |= al.try_insert_ephemeral(
-            EphemeralEntry {
-                ip: dst.ip(),
-                ports: rule.ports,
-                proto: rule.proto,
-                expiry: now + READMIT_TTL,
-                domain: rule.name,
-            },
-            limits,
-        );
+        added |= al.try_insert_ephemeral(EphemeralEntry {
+            ip: dst.ip(),
+            ports: rule.ports,
+            proto: rule.proto,
+            expiry: now + READMIT_TTL,
+            domain: rule.name,
+        });
     }
     added
 }
@@ -358,7 +351,6 @@ impl QueryHandler for FilteringResolver {
         let domains = self.domains.clone();
         let pending = self.pending.clone();
         let upstreams = self.upstreams.clone();
-        let limits = self.limits.clone();
         let events = self.events.clone();
 
         Box::pin(async move {
@@ -410,7 +402,7 @@ impl QueryHandler for FilteringResolver {
             // Admit only for address queries; other types are forwarded
             // as-is without touching the egress set.
             let answers = if qtype == TYPE_A || qtype == TYPE_AAAA {
-                admit(&allowlist, &matched, &parsed.answers, &limits)
+                admit(&allowlist, &matched, &parsed.answers)
             } else {
                 Vec::new()
             };
@@ -508,7 +500,7 @@ mod tests {
             data: RData::A("203.0.113.10".parse().unwrap()),
         }];
 
-        assert_eq!(admit(&al, &rules, &answers, &Limits::default()).len(), 1);
+        assert_eq!(admit(&al, &rules, &answers).len(), 1);
         let decision = al.read().unwrap().evaluate(
             "203.0.113.10:443".parse().unwrap(),
             Proto::Tcp,
@@ -541,7 +533,7 @@ mod tests {
         };
         let answers = vec![record("169.254.169.254"), record("203.0.113.10")];
 
-        assert_eq!(admit(&al, &rules, &answers, &Limits::default()).len(), 2);
+        assert_eq!(admit(&al, &rules, &answers).len(), 2);
         let allowed = |dst: &str| {
             al.read()
                 .unwrap()
@@ -574,14 +566,7 @@ mod tests {
         let al = shared(Allowlist::from_policy(&pol).unwrap());
         let domains = domain::shared(DomainAllowlist::from_policy(&pol).unwrap());
         let readmit = |name: &str, dst: &str, proto| {
-            readmit_remembered(
-                &al,
-                &domains,
-                &Limits::default(),
-                name,
-                dst.parse().unwrap(),
-                proto,
-            )
+            readmit_remembered(&al, &domains, name, dst.parse().unwrap(), proto)
         };
 
         assert!(!readmit("allowed.test", "203.0.113.10:80", Proto::Tcp));
@@ -623,7 +608,7 @@ mod tests {
             data: RData::A("203.0.113.10".parse().unwrap()),
         }];
 
-        assert_eq!(admit(&al, &rules, &answers, &Limits::default()).len(), 1);
+        assert_eq!(admit(&al, &rules, &answers).len(), 1);
         let allowed = |dst: &str, proto| {
             al.read()
                 .unwrap()
@@ -1137,31 +1122,19 @@ mod tests {
 
     #[test]
     fn admit_inserts_clamped_ephemeral_scoped_to_rule() {
-        let (_r, al) = resolver_with_domain("allowed.test");
-        let rule = DomainAllowlist::from_policy(&VmPolicy {
-            rules: vec![Rule::Domain {
-                name: "allowed.test".into(),
-                scope: DomainScope::Subdomains,
-                ports: Some("443".into()),
-                proto: Some("tcp".into()),
-            }],
-            ..VmPolicy::default()
-        })
-        .unwrap();
-        let rule: Vec<DomainRule> = rule.matches("allowed.test").into_iter().cloned().collect();
-        let limits = Limits {
+        let (al, rule) = allowlist_and_rules_with_limits(Limits {
             max_ephemeral_entries: 10,
             ttl_floor_s: 30,
             ttl_cap_s: 300,
             ..Default::default()
-        };
+        });
 
         let answers = vec![wire::Rr {
             name: "allowed.test".into(),
             ttl: 5, // below floor
             data: RData::A("203.0.113.10".parse().unwrap()),
         }];
-        let admitted = admit(&al, &rule, &answers, &limits);
+        let admitted = admit(&al, &rule, &answers);
         assert_eq!(admitted.len(), 1);
         assert_eq!(admitted[0].ttl, 30); // clamped to floor
 
@@ -1189,24 +1162,12 @@ mod tests {
         // A single allowed name that resolves to a spray of IPs must not admit
         // more than the per-VM count cap; the overflow is dropped and not
         // returned to the guest.
-        let (_r, al) = resolver_with_domain("allowed.test");
-        let rule = DomainAllowlist::from_policy(&VmPolicy {
-            rules: vec![Rule::Domain {
-                name: "allowed.test".into(),
-                scope: DomainScope::Subdomains,
-                ports: Some("443".into()),
-                proto: Some("tcp".into()),
-            }],
-            ..VmPolicy::default()
-        })
-        .unwrap();
-        let rule: Vec<DomainRule> = rule.matches("allowed.test").into_iter().cloned().collect();
-        let limits = Limits {
+        let (al, rule) = allowlist_and_rules_with_limits(Limits {
             max_ephemeral_entries: 3,
             ttl_floor_s: 30,
             ttl_cap_s: 300,
             ..Default::default()
-        };
+        });
 
         let answers: Vec<wire::Rr> = (1..=10u8)
             .map(|i| wire::Rr {
@@ -1215,8 +1176,68 @@ mod tests {
                 data: RData::A(std::net::Ipv4Addr::new(203, 0, 113, i)),
             })
             .collect();
-        let admitted = admit(&al, &rule, &answers, &limits);
+        let admitted = admit(&al, &rule, &answers);
         assert_eq!(admitted.len(), 3); // capped at max_ephemeral_entries
         assert_eq!(al.read().unwrap().ephemeral_len(), 3);
+    }
+
+    /// A pushed policy's limits govern the next answer: its TTL follows the new
+    /// floor and its address counts against the new cap.
+    #[test]
+    fn admit_follows_limits_swapped_in_later() {
+        let (al, rule) = allowlist_and_rules_with_limits(Limits {
+            ttl_floor_s: 30,
+            ttl_cap_s: 300,
+            ..Default::default()
+        });
+        let answer = |last: u8| {
+            vec![wire::Rr {
+                name: "allowed.test".into(),
+                ttl: 5,
+                data: RData::A(std::net::Ipv4Addr::new(203, 0, 113, last)),
+            }]
+        };
+        assert_eq!(admit(&al, &rule, &answer(1))[0].ttl, 30);
+
+        let mut pushed = allowed_test_policy(Limits {
+            max_ephemeral_entries: 2,
+            ttl_floor_s: 120,
+            ttl_cap_s: 300,
+            ..Default::default()
+        });
+        al.write().unwrap().swap_policy(&pushed).unwrap();
+        assert_eq!(admit(&al, &rule, &answer(2))[0].ttl, 120);
+        assert!(admit(&al, &rule, &answer(3)).is_empty());
+
+        pushed.limits.max_ephemeral_entries = 3;
+        al.write().unwrap().swap_policy(&pushed).unwrap();
+        assert_eq!(admit(&al, &rule, &answer(3)).len(), 1);
+    }
+
+    /// `allowed.test` (and subdomains) on tcp/443, under `limits`.
+    fn allowed_test_policy(limits: Limits) -> VmPolicy {
+        VmPolicy {
+            rules: vec![Rule::Domain {
+                name: "allowed.test".into(),
+                scope: DomainScope::Subdomains,
+                ports: Some("443".into()),
+                proto: Some("tcp".into()),
+            }],
+            limits,
+            ..VmPolicy::default()
+        }
+    }
+
+    /// The allowlist for [`allowed_test_policy`] and the rules matching
+    /// `allowed.test`.
+    fn allowlist_and_rules_with_limits(limits: Limits) -> (SharedAllowlist, Vec<DomainRule>) {
+        let pol = allowed_test_policy(limits);
+        let rules = DomainAllowlist::from_policy(&pol)
+            .unwrap()
+            .matches("allowed.test")
+            .into_iter()
+            .cloned()
+            .collect();
+        (shared(Allowlist::from_policy(&pol).unwrap()), rules)
     }
 }

@@ -690,9 +690,8 @@ async fn serve(
     {
         let allowlist = allowlist.clone();
         let domains = domains.clone();
-        let limits = plan.policy.limits.clone();
         pending.set_readmit(Arc::new(move |name, dst, proto| {
-            readmit_remembered(&allowlist, &domains, &limits, name, dst, proto)
+            readmit_remembered(&allowlist, &domains, name, dst, proto)
         }));
     }
     // The 1 s request sweep: release what a rule now covers, then deny whatever
@@ -1415,9 +1414,8 @@ mod tests {
         let pending = sodabox_common::request::shared();
         {
             let (al, domains) = (al.clone(), domains.clone());
-            let limits = policy.limits.clone();
             pending.set_readmit(Arc::new(move |name, dst, proto| {
-                readmit_remembered(&al, &domains, &limits, name, dst, proto)
+                readmit_remembered(&al, &domains, name, dst, proto)
             }));
         }
         for ip in ["203.0.113.1", "203.0.113.2", "192.168.1.1"] {
