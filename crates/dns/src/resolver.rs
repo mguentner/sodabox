@@ -21,7 +21,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use sodabox_common::allowlist::{is_public_ip, EphemeralEntry, Proto, SharedAllowlist};
-use sodabox_common::event::{now_ts, DnsVerdict, Event};
+use sodabox_common::event::{now_ts, DnsVerdict, Event, RefusalReason};
 use sodabox_common::policy::{Limits, VmPolicy};
 use sodabox_common::request::{refusal_reason, PendingRequests, RequestVerdict, REQUEST_TTL};
 use tokio::net::UdpSocket;
@@ -202,18 +202,19 @@ fn rules_for(domains: &SharedDomainAllowlist, name: &str) -> Vec<DomainRule> {
 
 /// Admit `answers`' A/AAAA IPs into the ephemeral set, once per rule that admits
 /// (each with its own ports and proto), and collect the records to return to the
-/// guest. Returns the admitted answers. The TTL bounds and caps are the
-/// allowlist's, so a pushed policy's limits apply from its next answer on.
+/// guest. Returns the admitted answers, and the cap that cut them short if one
+/// did. The TTL bounds and caps are the allowlist's, so a pushed policy's limits
+/// apply from its next answer on.
 fn admit(
     allowlist: &SharedAllowlist,
     rules: &[DomainRule],
     answers: &[wire::Rr],
-) -> Vec<wire::Answer> {
+) -> (Vec<wire::Answer>, Option<RefusalReason>) {
     let now = Instant::now();
     let mut out = Vec::new();
     // Fail-closed on a poisoned lock: skip admission (guest just won't reach it).
     let Ok(mut al) = allowlist.write() else {
-        return out;
+        return (out, None);
     };
     let limits = al.limits().clone();
     al.prune_expired(now);
@@ -245,8 +246,8 @@ fn admit(
         // proxy holds whatever it dials there as its own request (ADR-0021).
         // Nor does a non-public address, whatever the rule: the name's owner
         // picks its records, so the user decides on those one by one.
-        let admitted = !is_public_ip(ip)
-            || rules.iter().filter(|r| r.admits).all(|rule| {
+        if is_public_ip(ip) {
+            let admitted = rules.iter().filter(|r| r.admits).try_for_each(|rule| {
                 al.try_insert_ephemeral(EphemeralEntry {
                     ip,
                     ports: rule.ports.clone(),
@@ -255,8 +256,9 @@ fn admit(
                     domain: rule.name.clone(),
                 })
             });
-        if !admitted {
-            break;
+            if let Err(cap) = admitted {
+                return (out, Some(cap));
+            }
         }
         out.push(wire::Answer {
             name: rr.name.clone(),
@@ -267,7 +269,7 @@ fn admit(
             },
         });
     }
-    out
+    (out, None)
 }
 
 /// Restore the permit for an address `name` returned earlier, if a `domain` rule
@@ -297,13 +299,15 @@ pub fn readmit_remembered(
     al.prune_expired(now);
     let mut added = false;
     for rule in covering {
-        added |= al.try_insert_ephemeral(EphemeralEntry {
-            ip: dst.ip(),
-            ports: rule.ports,
-            proto: rule.proto,
-            expiry: now + READMIT_TTL,
-            domain: rule.name,
-        });
+        added |= al
+            .try_insert_ephemeral(EphemeralEntry {
+                ip: dst.ip(),
+                ports: rule.ports,
+                proto: rule.proto,
+                expiry: now + READMIT_TTL,
+                domain: rule.name,
+            })
+            .is_ok();
     }
     added
 }
@@ -401,10 +405,10 @@ impl QueryHandler for FilteringResolver {
 
             // Admit only for address queries; other types are forwarded
             // as-is without touching the egress set.
-            let answers = if qtype == TYPE_A || qtype == TYPE_AAAA {
+            let (answers, cap) = if qtype == TYPE_A || qtype == TYPE_AAAA {
                 admit(&allowlist, &matched, &parsed.answers)
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
 
             // Remember which name these addresses came from, for the requests
@@ -421,14 +425,15 @@ impl QueryHandler for FilteringResolver {
             }
 
             // Allowed: report the name, the IPs it authorized into the ephemeral
-            // egress set, and the soonest TTL those entries expire at.
+            // egress set, and the soonest TTL those entries expire at — plus the
+            // cap, if one kept addresses from the guest.
             events.emit(Event::Dns {
                 ts: now_ts(),
                 verdict: DnsVerdict::Allowed,
                 qname: name,
                 answers: answers.iter().filter_map(answer_ip).collect(),
                 ttl: answers.iter().map(|a| a.ttl).min().unwrap_or(0),
-                reason: None,
+                reason: cap,
             });
 
             Response::Packet(wire::build_response(&query, parsed.rcode, &answers))
@@ -500,7 +505,7 @@ mod tests {
             data: RData::A("203.0.113.10".parse().unwrap()),
         }];
 
-        assert_eq!(admit(&al, &rules, &answers).len(), 1);
+        assert_eq!(admit(&al, &rules, &answers).0.len(), 1);
         let decision = al.read().unwrap().evaluate(
             "203.0.113.10:443".parse().unwrap(),
             Proto::Tcp,
@@ -533,7 +538,7 @@ mod tests {
         };
         let answers = vec![record("169.254.169.254"), record("203.0.113.10")];
 
-        assert_eq!(admit(&al, &rules, &answers).len(), 2);
+        assert_eq!(admit(&al, &rules, &answers).0.len(), 2);
         let allowed = |dst: &str| {
             al.read()
                 .unwrap()
@@ -608,7 +613,7 @@ mod tests {
             data: RData::A("203.0.113.10".parse().unwrap()),
         }];
 
-        assert_eq!(admit(&al, &rules, &answers).len(), 1);
+        assert_eq!(admit(&al, &rules, &answers).0.len(), 1);
         let allowed = |dst: &str, proto| {
             al.read()
                 .unwrap()
@@ -1034,6 +1039,61 @@ mod tests {
         assert_eq!(al.read().unwrap().ephemeral_len(), 1);
     }
 
+    /// With the ephemeral set full, an allowed name still answers NOERROR but
+    /// without its address, and the event says which cap kept it out.
+    #[tokio::test]
+    async fn a_full_ephemeral_set_is_reported_on_the_dns_event() {
+        let upstream = spawn_fake_upstream(Ipv4Addr::new(198, 51, 100, 5), 300).await;
+        let pol = VmPolicy {
+            rules: vec![Rule::Domain {
+                name: "allowed.test".into(),
+                scope: DomainScope::Subdomains,
+                ports: None,
+                proto: None,
+            }],
+            limits: Limits {
+                max_ephemeral_entries: 1,
+                ..Default::default()
+            },
+            ..VmPolicy::default()
+        };
+        let al = shared(Allowlist::from_policy(&pol).unwrap());
+        al.write().unwrap().insert_ephemeral(EphemeralEntry {
+            ip: "203.0.113.1".parse().unwrap(),
+            ports: sodabox_common::allowlist::PortSpec::any(),
+            proto: None,
+            expiry: Instant::now() + Duration::from_secs(300),
+            domain: "allowed.test".into(),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let r = FilteringResolver::new(&pol, al, vec![upstream])
+            .unwrap()
+            .with_events(Arc::new(ChannelEvents::new(tx)));
+
+        let q =
+            wire::parse_query(&wire::build_query(0x57, "allowed.test", TYPE_A).unwrap()).unwrap();
+        let Response::Packet(p) = r.handle(q, "127.0.0.1:1".parse().unwrap()).await else {
+            panic!("expected a reply");
+        };
+        let parsed = wire::parse_response(&p).unwrap();
+        assert_eq!(parsed.rcode, RCODE_NOERROR);
+        assert!(parsed.answers.is_empty());
+
+        match rx.try_recv().expect("a dns event") {
+            Event::Dns {
+                verdict,
+                answers,
+                reason,
+                ..
+            } => {
+                assert_eq!(verdict, DnsVerdict::Allowed);
+                assert!(answers.is_empty());
+                assert_eq!(reason, Some(RefusalReason::EntriesLimit));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn refused_query_emits_a_refused_event() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1134,9 +1194,10 @@ mod tests {
             ttl: 5, // below floor
             data: RData::A("203.0.113.10".parse().unwrap()),
         }];
-        let admitted = admit(&al, &rule, &answers);
+        let (admitted, cap) = admit(&al, &rule, &answers);
         assert_eq!(admitted.len(), 1);
         assert_eq!(admitted[0].ttl, 30); // clamped to floor
+        assert_eq!(cap, None);
 
         // The proxy would now allow tcp/443 to that IP.
         use sodabox_common::allowlist::Decision;
@@ -1176,8 +1237,9 @@ mod tests {
                 data: RData::A(std::net::Ipv4Addr::new(203, 0, 113, i)),
             })
             .collect();
-        let admitted = admit(&al, &rule, &answers);
+        let (admitted, cap) = admit(&al, &rule, &answers);
         assert_eq!(admitted.len(), 3); // capped at max_ephemeral_entries
+        assert_eq!(cap, Some(RefusalReason::EntriesLimit));
         assert_eq!(al.read().unwrap().ephemeral_len(), 3);
     }
 
@@ -1197,7 +1259,7 @@ mod tests {
                 data: RData::A(std::net::Ipv4Addr::new(203, 0, 113, last)),
             }]
         };
-        assert_eq!(admit(&al, &rule, &answer(1))[0].ttl, 30);
+        assert_eq!(admit(&al, &rule, &answer(1)).0[0].ttl, 30);
 
         let mut pushed = allowed_test_policy(Limits {
             max_ephemeral_entries: 2,
@@ -1206,12 +1268,12 @@ mod tests {
             ..Default::default()
         });
         al.write().unwrap().swap_policy(&pushed).unwrap();
-        assert_eq!(admit(&al, &rule, &answer(2))[0].ttl, 120);
-        assert!(admit(&al, &rule, &answer(3)).is_empty());
+        assert_eq!(admit(&al, &rule, &answer(2)).0[0].ttl, 120);
+        assert!(admit(&al, &rule, &answer(3)).0.is_empty());
 
         pushed.limits.max_ephemeral_entries = 3;
         al.write().unwrap().swap_policy(&pushed).unwrap();
-        assert_eq!(admit(&al, &rule, &answer(3)).len(), 1);
+        assert_eq!(admit(&al, &rule, &answer(3)).0.len(), 1);
     }
 
     /// `allowed.test` (and subdomains) on tcp/443, under `limits`.

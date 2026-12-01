@@ -293,6 +293,22 @@ mod tests {
         .unwrap();
         assert!(render(&refused).contains("evil.test (blocklist)"));
 
+        let capped = serde_json::to_string(&Event::Dns {
+            ts: 0,
+            verdict: DnsVerdict::Allowed,
+            qname: "example.com".into(),
+            answers: Vec::new(),
+            ttl: 0,
+            reason: Some(sodabox_common::event::RefusalReason::EntriesLimit),
+        })
+        .unwrap();
+        let line = render(&capped);
+        assert!(line.contains("DNS-OK"), "{line}");
+        assert!(
+            line.contains("example.com (policy.limits.max_ephemeral_entries limit exceeded)"),
+            "{line}"
+        );
+
         // A line from before reasons existed still reads.
         let old =
             r#"{"type":"dns","ts":0,"verdict":"refused","qname":"evil.test","answers":[],"ttl":0}"#;

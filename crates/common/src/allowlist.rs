@@ -16,6 +16,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use crate::event::RefusalReason;
 use crate::policy::{Limits, Rule, VmPolicy};
 
 /// The live allowlist shared between the filter proxy (reader) and the DNS
@@ -424,7 +425,7 @@ impl Allowlist {
     /// Admit an ephemeral permit, enforcing the per-VM anti-abuse caps:
     /// reject if it would push the live set past
     /// `max_ephemeral_entries` (count) or `max_ephemeral_bytes` (estimated total
-    /// size). Returns `true` if admitted, `false` if a cap would be exceeded — in
+    /// size). Returns `Ok` if admitted, or the cap that would be exceeded — in
     /// which case the entry is dropped and that IP simply stays deny-by-default.
     ///
     /// A permit already in the set is refreshed instead: its expiry moves to the
@@ -435,20 +436,20 @@ impl Allowlist {
     /// against a live spray.
     ///
     /// [`prune_expired`]: Allowlist::prune_expired
-    pub fn try_insert_ephemeral(&mut self, entry: EphemeralEntry) -> bool {
+    pub fn try_insert_ephemeral(&mut self, entry: EphemeralEntry) -> Result<(), RefusalReason> {
         let (key, expiry) = entry.into_parts();
         if let Some(e) = self.ephemeral.get_mut(&key) {
             *e = (*e).max(expiry);
-            return true;
+            return Ok(());
         }
         if self.ephemeral.len() >= self.limits.max_ephemeral_entries as usize {
-            return false;
+            return Err(RefusalReason::EntriesLimit);
         }
         if self.ephemeral_bytes() + key.heap_size() > self.limits.max_ephemeral_bytes as usize {
-            return false;
+            return Err(RefusalReason::BytesLimit);
         }
         self.ephemeral.insert(key, expiry);
-        true
+        Ok(())
     }
 
     /// Drop expired ephemeral entries as of `now`.
@@ -682,10 +683,17 @@ mod tests {
     #[test]
     fn try_insert_enforces_count_cap() {
         let mut al = capped(2, u64::MAX); // count binds, size doesn't
-        assert!(al.try_insert_ephemeral(ephemeral_for("203.0.113.1", "example.com")));
-        assert!(al.try_insert_ephemeral(ephemeral_for("203.0.113.2", "example.com")));
+        assert!(al
+            .try_insert_ephemeral(ephemeral_for("203.0.113.1", "example.com"))
+            .is_ok());
+        assert!(al
+            .try_insert_ephemeral(ephemeral_for("203.0.113.2", "example.com"))
+            .is_ok());
         // The third would exceed the count cap and is refused; nothing is added.
-        assert!(!al.try_insert_ephemeral(ephemeral_for("203.0.113.3", "example.com")));
+        assert_eq!(
+            al.try_insert_ephemeral(ephemeral_for("203.0.113.3", "example.com")),
+            Err(RefusalReason::EntriesLimit)
+        );
         assert_eq!(al.ephemeral_len(), 2);
     }
 
@@ -697,17 +705,24 @@ mod tests {
             .0
             .heap_size() as u64;
         let mut al = capped(u32::MAX, one); // size binds, count doesn't
-        assert!(al.try_insert_ephemeral(ephemeral_for("203.0.113.1", "example.com")));
+        assert!(al
+            .try_insert_ephemeral(ephemeral_for("203.0.113.1", "example.com"))
+            .is_ok());
         assert_eq!(al.ephemeral_bytes(), one as usize);
         // A second would push total size over the cap -> refused.
-        assert!(!al.try_insert_ephemeral(ephemeral_for("203.0.113.2", "example.com")));
+        assert_eq!(
+            al.try_insert_ephemeral(ephemeral_for("203.0.113.2", "example.com")),
+            Err(RefusalReason::BytesLimit)
+        );
         assert_eq!(al.ephemeral_len(), 1);
         assert_eq!(al.ephemeral_bytes(), one as usize);
 
         // Pruning the (only) entry frees the budget so admission resumes.
         al.prune_expired(Instant::now() + Duration::from_secs(600));
         assert_eq!(al.ephemeral_bytes(), 0);
-        assert!(al.try_insert_ephemeral(ephemeral_for("203.0.113.3", "example.com")));
+        assert!(al
+            .try_insert_ephemeral(ephemeral_for("203.0.113.3", "example.com"))
+            .is_ok());
     }
 
     /// Pushed limits apply at once: a lowered cap refuses the next address, a
@@ -715,15 +730,21 @@ mod tests {
     #[test]
     fn swapped_limits_take_effect_and_bad_ones_are_rejected() {
         let mut al = capped(2, u64::MAX);
-        assert!(al.try_insert_ephemeral(ephemeral_for("203.0.113.1", "example.com")));
+        assert!(al
+            .try_insert_ephemeral(ephemeral_for("203.0.113.1", "example.com"))
+            .is_ok());
 
         al.swap_policy(&capped_policy(1, u64::MAX)).unwrap();
-        assert!(!al.try_insert_ephemeral(ephemeral_for("203.0.113.2", "example.com")));
+        assert!(al
+            .try_insert_ephemeral(ephemeral_for("203.0.113.2", "example.com"))
+            .is_err());
         // Lowering a cap doesn't evict what is already admitted.
         assert_eq!(al.ephemeral_len(), 1);
 
         al.swap_policy(&capped_policy(2, u64::MAX)).unwrap();
-        assert!(al.try_insert_ephemeral(ephemeral_for("203.0.113.2", "example.com")));
+        assert!(al
+            .try_insert_ephemeral(ephemeral_for("203.0.113.2", "example.com"))
+            .is_ok());
 
         let mut bad = capped_policy(10, u64::MAX);
         bad.limits.ttl_floor_s = 600;
@@ -755,15 +776,15 @@ mod tests {
             .is_allow()
         };
 
-        assert!(al.try_insert_ephemeral(until(60)));
+        assert!(al.try_insert_ephemeral(until(60)).is_ok());
         // The set is full now; the same permit is still taken.
-        assert!(al.try_insert_ephemeral(until(60)));
+        assert!(al.try_insert_ephemeral(until(60)).is_ok());
         assert_eq!(al.ephemeral_len(), 1);
 
         // A shorter expiry doesn't cut the permit short, a longer one extends it.
-        assert!(al.try_insert_ephemeral(until(10)));
+        assert!(al.try_insert_ephemeral(until(10)).is_ok());
         assert!(allowed_at(&al, 59));
-        assert!(al.try_insert_ephemeral(until(120)));
+        assert!(al.try_insert_ephemeral(until(120)).is_ok());
         assert!(allowed_at(&al, 119));
         assert!(!allowed_at(&al, 120));
         al.insert_ephemeral(until(30));
@@ -779,19 +800,25 @@ mod tests {
         let mut al = capped(3, u64::MAX);
         let base = || ephemeral_for("203.0.113.1", "example.com");
 
-        assert!(al.try_insert_ephemeral(base()));
-        assert!(al.try_insert_ephemeral(EphemeralEntry {
-            ports: PortSpec::parse(Some("443")).unwrap(),
-            ..base()
-        }));
-        assert!(al.try_insert_ephemeral(EphemeralEntry {
-            proto: Some(Proto::Udp),
-            ..base()
-        }));
-        assert!(!al.try_insert_ephemeral(EphemeralEntry {
-            domain: "example.org".into(),
-            ..base()
-        }));
+        assert!(al.try_insert_ephemeral(base()).is_ok());
+        assert!(al
+            .try_insert_ephemeral(EphemeralEntry {
+                ports: PortSpec::parse(Some("443")).unwrap(),
+                ..base()
+            })
+            .is_ok());
+        assert!(al
+            .try_insert_ephemeral(EphemeralEntry {
+                proto: Some(Proto::Udp),
+                ..base()
+            })
+            .is_ok());
+        assert!(al
+            .try_insert_ephemeral(EphemeralEntry {
+                domain: "example.org".into(),
+                ..base()
+            })
+            .is_err());
         assert_eq!(al.ephemeral_len(), 3);
     }
 

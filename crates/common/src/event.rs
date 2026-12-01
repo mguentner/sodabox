@@ -146,6 +146,11 @@ pub enum RefusalReason {
     NotCovered,
     /// The gateway is off or the guest has no `service` rule for it.
     NoAccess,
+    /// The DNS filter dropped answer addresses: the ephemeral set already
+    /// holds `max_ephemeral_entries` permits.
+    EntriesLimit,
+    /// Likewise, at the `max_ephemeral_bytes` size cap.
+    BytesLimit,
 }
 
 impl RefusalReason {
@@ -158,6 +163,8 @@ impl RefusalReason {
             RefusalReason::QueueFull => "queue full",
             RefusalReason::NotCovered => "not covered",
             RefusalReason::NoAccess => "no access",
+            RefusalReason::EntriesLimit => "policy.limits.max_ephemeral_entries limit exceeded",
+            RefusalReason::BytesLimit => "policy.limits.max_ephemeral_bytes limit exceeded",
         }
     }
 }
