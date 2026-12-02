@@ -1,5 +1,6 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use clap_complete::engine::ArgValueCandidates;
+use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter};
+use clap_complete::env::{Elvish, Fish, Powershell, Shells};
 use clap_complete::CompleteEnv;
 use sodabox_common::vm::Persist;
 
@@ -84,8 +85,10 @@ enum Cmd {
     /// <vm>:<path>, relative guest paths are under the guest work dir
     Cp {
         /// source: a host path or <vm>:<path>
+        #[arg(add = ArgValueCompleter::new(complete::cp_operand))]
         src: String,
         /// destination: a host path or <vm>:<path>
+        #[arg(add = ArgValueCompleter::new(complete::cp_operand))]
         dst: String,
         /// login user in the guest (default: root)
         #[arg(long, short = 'l', default_value = "root")]
@@ -339,7 +342,16 @@ fn main() -> anyhow::Result<()> {
     }
     // `COMPLETE=<shell> soda …` is the shell asking for completions (or, with
     // no further args, for its registration script): answer and exit.
-    CompleteEnv::with_factory(Cli::command).complete();
+    // bash and zsh get our own stubs so `<vm>:<path>` completes (complete::shells).
+    CompleteEnv::with_factory(Cli::command)
+        .shells(Shells(&[
+            &complete::Bash,
+            &Elvish,
+            &Fish,
+            &Powershell,
+            &complete::Zsh,
+        ]))
+        .complete();
 
     let cli = Cli::parse();
     match cli.cmd {

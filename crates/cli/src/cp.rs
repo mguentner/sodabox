@@ -29,22 +29,26 @@ enum Operand {
     },
 }
 
-/// Parse an operand: `<vm>:<path>` when the part before the first `:` names a
-/// VM (`is_vm`) and holds no `/`, else a host path. Pure over `is_vm`.
+/// Split `<vm>:<path>` into the VM and the path as typed, when the part before
+/// the first `:` names a VM (`is_vm`) and holds no `/`. Pure over `is_vm`.
+pub(crate) fn split_remote(s: &str, is_vm: impl Fn(&str) -> bool) -> Option<(&str, &str)> {
+    let (vm, path) = s.split_once(':')?;
+    (!vm.is_empty() && !vm.contains('/') && is_vm(vm)).then_some((vm, path))
+}
+
+/// Parse an operand: `<vm>:<path>` (see [`split_remote`]), else a host path.
 fn parse_operand(s: &str, is_vm: impl Fn(&str) -> bool) -> Operand {
-    if let Some((vm, path)) = s.split_once(':') {
-        if !vm.is_empty() && !vm.contains('/') && is_vm(vm) {
-            return Operand::Remote {
-                vm: vm.to_string(),
-                path: resolve_remote(path),
-            };
-        }
+    match split_remote(s, is_vm) {
+        Some((vm, path)) => Operand::Remote {
+            vm: vm.to_string(),
+            path: resolve_remote(path),
+        },
+        None => Operand::Local(PathBuf::from(s)),
     }
-    Operand::Local(PathBuf::from(s))
 }
 
 /// Anchor a relative (or empty) guest path at the guest work dir.
-fn resolve_remote(path: &str) -> String {
+pub(crate) fn resolve_remote(path: &str) -> String {
     if path.starts_with('/') {
         path.to_string()
     } else if path.is_empty() {
@@ -195,6 +199,14 @@ mod tests {
             parse_operand(":foo", only_web),
             Operand::Local(":foo".into())
         );
+    }
+
+    #[test]
+    fn split_remote_keeps_the_path_as_typed() {
+        assert_eq!(split_remote("web:a/b", only_web), Some(("web", "a/b")));
+        assert_eq!(split_remote("web:", only_web), Some(("web", "")));
+        assert_eq!(split_remote("web", only_web), None);
+        assert_eq!(split_remote("other:x", only_web), None);
     }
 
     #[test]

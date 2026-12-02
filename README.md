@@ -342,6 +342,7 @@ or like this
 
 The nix package installs completions for bash, zsh and fish. They complete
 VM, profile and dotfile collection names as well as subcommands and flags.
+Using tab completion with `soda cp` suggests remote and local files.
 Without the package, load them from your shell's startup file:
 
 ```sh
@@ -379,6 +380,8 @@ You can also copy individual files:
 ```
 $ soda cp README.md examplevm:/tmp/.
 ```
+
+You may use tab-completion for `soda cp`.
 
 Pay attention when using `rsync` to sync a `git` repository it may contain
 hostile [git hooks](https://git-scm.com/book/en/v2/Customizing-Git-Git-Hooks).
