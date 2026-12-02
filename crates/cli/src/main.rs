@@ -342,14 +342,16 @@ fn main() -> anyhow::Result<()> {
     }
     // `COMPLETE=<shell> soda …` is the shell asking for completions (or, with
     // no further args, for its registration script): answer and exit.
-    // bash and zsh get our own stubs so `<vm>:<path>` completes (complete::shells).
+    // bash and zsh get our own stubs so `<vm>:<path>` completes, and no shell
+    // offers flags before a `-` is typed (complete::shells).
+    use complete::FlagsOnDash;
     CompleteEnv::with_factory(Cli::command)
         .shells(Shells(&[
-            &complete::Bash,
-            &Elvish,
-            &Fish,
-            &Powershell,
-            &complete::Zsh,
+            &FlagsOnDash(complete::Bash),
+            &FlagsOnDash(Elvish),
+            &FlagsOnDash(Fish),
+            &FlagsOnDash(Powershell),
+            &FlagsOnDash(complete::Zsh),
         ]))
         .complete();
 

@@ -16,14 +16,15 @@ use sodabox_common::ssh::{hardened_ssh_opts, ssh_bin, tool_key_path, SshEndpoint
 use sodabox_common::{paths, profile, vm::VmMeta};
 
 mod shells;
-pub use shells::{Bash, Zsh};
+pub use shells::{Bash, FlagsOnDash, Zsh};
 
-/// Existing VMs, with their persistence mode as the description.
+/// Existing VMs. No description: zsh groups candidates that share one, which
+/// shuffles the list.
 pub fn vms() -> Vec<CompletionCandidate> {
     VmMeta::list()
         .unwrap_or_default()
         .into_iter()
-        .map(|m| CompletionCandidate::new(&m.name).help(Some(m.persist.as_str().into())))
+        .map(|m| CompletionCandidate::new(&m.name))
         .collect()
 }
 
@@ -88,10 +89,7 @@ pub fn cp_operand(current: &OsStr) -> Vec<CompletionCandidate> {
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|m| m.name.starts_with(cur))
-                .map(|m| {
-                    CompletionCandidate::new(format!("{}:", m.name))
-                        .help(Some(m.persist.as_str().into()))
-                }),
+                .map(|m| CompletionCandidate::new(format!("{}:", m.name))),
         );
     }
     out.extend(PathCompleter::any().complete(current));

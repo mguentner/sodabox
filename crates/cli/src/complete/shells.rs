@@ -11,11 +11,72 @@
 //! description at the first `:` even when it is escaped (`web\:/etc/`), so
 //! remote dirs and `<vm>:` got a trailing space. [`Zsh`] splits at the first
 //! unescaped `:` and adds no suffix after a value ending in `:`.
+//!
+//! [`FlagsOnDash`] wraps any of them so flags are only offered once the word
+//! under the cursor starts with `-`.
 
 use std::ffi::OsString;
 use std::path::Path;
 
+use clap::Command;
 use clap_complete::env::EnvCompleter;
+
+/// Holds flags back until the word under the cursor starts with `-`. They are
+/// marked hidden, and clap drops hidden candidates whenever anything else
+/// matches, so a word with nothing else to offer still lists them.
+pub struct FlagsOnDash<S>(pub S);
+
+impl<S: EnvCompleter> EnvCompleter for FlagsOnDash<S> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn is(&self, name: &str) -> bool {
+        self.0.is(name)
+    }
+
+    fn write_registration(
+        &self,
+        var: &str,
+        name: &str,
+        bin: &str,
+        completer: &str,
+        buf: &mut dyn std::io::Write,
+    ) -> Result<(), std::io::Error> {
+        self.0.write_registration(var, name, bin, completer, buf)
+    }
+
+    fn write_complete(
+        &self,
+        cmd: &mut Command,
+        args: Vec<OsString>,
+        current_dir: Option<&Path>,
+        buf: &mut dyn std::io::Write,
+    ) -> Result<(), std::io::Error> {
+        if !current_word(&args).as_encoded_bytes().starts_with(b"-") {
+            // Build first so the generated --help/--version are there to hide.
+            cmd.build();
+            *cmd = hide_flags(std::mem::take(cmd));
+        }
+        self.0.write_complete(cmd, args, current_dir, buf)
+    }
+}
+
+/// The word being completed: `_CLAP_COMPLETE_INDEX` where the stub sets it
+/// (zsh leaves an empty word out, hence the default), else the last argument.
+fn current_word(args: &[OsString]) -> OsString {
+    let index = std::env::var("_CLAP_COMPLETE_INDEX")
+        .ok()
+        .and_then(|i| i.parse::<usize>().ok())
+        .unwrap_or(args.len().saturating_sub(1));
+    args.get(index).cloned().unwrap_or_default()
+}
+
+/// `cmd` with every non-positional argument hidden, in all subcommands.
+fn hide_flags(cmd: Command) -> Command {
+    cmd.mut_args(|a| if a.is_positional() { a } else { a.hide(true) })
+        .mut_subcommands(hide_flags)
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Bash;
@@ -198,3 +259,53 @@ else
     complete -o nospace -o bashdefault -F _clap_complete_NAME BIN
 fi
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{Arg, ArgAction};
+
+    fn cli() -> Command {
+        Command::new("soda")
+            .subcommand(
+                Command::new("rm")
+                    .arg(Arg::new("name").value_parser(["web"]))
+                    .arg(Arg::new("yes").long("yes").action(ArgAction::SetTrue)),
+            )
+            .subcommand(Command::new("ls"))
+    }
+
+    /// Candidates for the last of `args`, flags hidden as `FlagsOnDash` does.
+    fn hidden(args: &[&str]) -> Vec<String> {
+        let mut cmd = cli();
+        cmd.build();
+        let mut cmd = hide_flags(cmd);
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let index = args.len() - 1;
+        clap_complete::engine::complete(&mut cmd, args, index, None)
+            .unwrap()
+            .iter()
+            .map(|c| c.get_value().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn flags_give_way_to_anything_else() {
+        assert_eq!(hidden(&["soda", "rm", ""]), ["web"]);
+        assert!(hidden(&["soda", ""]).iter().all(|v| !v.starts_with('-')));
+    }
+
+    #[test]
+    fn hidden_flags_still_complete_after_a_dash() {
+        assert!(hidden(&["soda", "rm", "--"]).contains(&"--yes".to_string()));
+    }
+
+    #[test]
+    fn current_word_falls_back_to_the_last_argument() {
+        let args: Vec<OsString> = ["soda", "rm", "-"].iter().map(OsString::from).collect();
+        // Not set by `cargo test`; fish and powershell don't set it either.
+        if std::env::var_os("_CLAP_COMPLETE_INDEX").is_none() {
+            assert_eq!(current_word(&args), "-");
+        }
+    }
+}
