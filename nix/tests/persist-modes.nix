@@ -142,6 +142,16 @@ in
         for vm, mode in [("vm-full", "full"), ("vm-home", "home"), ("vm-none", "none")]:
             assert any(r[0] == vm and r[4] == mode for r in rows), listing
 
+    with subtest("the guest resolves <nixpkgs> from its own image"):
+        start("vm-home")
+        nix_path = guest("vm-home", "echo $NIX_PATH").strip()
+        assert nix_path.startswith("nixpkgs=/nix/store/"), nix_path
+        src = nix_path.removeprefix("nixpkgs=")
+        guest("vm-home", f"test -e {src}/nixos/lib/eval-config.nix")
+        resolved = guest("vm-home", 'nix-instantiate --eval -E "toString <nixpkgs>"')
+        assert resolved.strip().strip('"') == src, (resolved, src)
+        stop("vm-home")
+
     with subtest("the guest layout is the same in every mode"):
         start("vm-home")
         mounts = guest("vm-home", "cat /proc/mounts")
