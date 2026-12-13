@@ -203,6 +203,50 @@ $ npins update nixpkgs
 to update the nixpkgs source that is used for building all VMs.
 Check out [npins](https://github.com/andir/npins) for more options.
 
+## dotfiles
+
+You probably want to reuse configs across VMs. For that, `sodabox` has collections
+of dotfiles under `.config/sodabox/dotfiles/<name>` holding files for the guest's
+`/root` folder. Use with `soda create --dotfiles name1,name2`.
+Conflicts are tolerated; the last collection to provide a file wins.
+
+### dotfiles are snapshots
+
+dotfiles are layered in terms of persistence and changes do not propagate.
+The hierarchy is as follows:
+
+* `$XDG_CONFIG_HOME/sodabox/dotfiles/<name>` - template for new VMs
+* `$XDG_DATA_HOME/sodabox/<vm>/dotfiles/` - merged and copied all the templates
+* `/root/` inside the VM
+
+On every start, the supervisor stages the VM's dotfiles/ onto the read-only erofs config disk.
+The guest service `sodabox-dotfiles` copies it into `/root` without overwriting existing files.
+
+If you change the template, it will only be applied for new VMs. Should you
+edit the data in `$XDG_DATA_HOME/sodabox/<vm>/dotfiles/`, it will only
+propagate to the VM on the first boot (persistence modes `full` and `home`) or
+if the persistence mode is `none` as this recreates `/root` on every boot.
+
+### Plain and dynamic dotfiles
+
+Plain files within `dotfiles/<name>` are copied to the config erofs disk without touching
+the `/nix/store` of the host. Mode bits are preserved.
+You may also use them for not-so-important secrets (still, be careful!).
+
+You can also hook custom nix code into a `default.nix` within the same folder.
+```nix
+{ lib }:
+{
+  "<path>" = { text = "..."; mode = "0644"; };
+}
+```
+Don't put secrets here: they end up in the host's world-readable Nix store!
+
+### Alternatives
+
+If you need more powerful dotfile management, you can hook `home-manager` into
+the guest's `configuration.nix`.
+
 ## Inference gateway
 
 A VM can use LLM providers without ever holding their API keys.
@@ -411,7 +455,7 @@ then review these commits (e.g. `git show examplevm/main`) and merge / cherry-pi
 
 ## Transparency
 
-Built mostly using agents. Human facing content (documentation, TUI) was edited by an human.
+Built mostly using agents. Human facing content (documentation, TUI) was edited by a human.
 
 ## License
 
