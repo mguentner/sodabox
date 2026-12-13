@@ -411,6 +411,13 @@
     "flakes"
   ];
 
+  # Point <nixpkgs> at the nixpkgs this guest is built with — the guest's npins
+  # pin (mkGuest always resolves it to a store path), replacing the dangling
+  # channel defaults. Because the store path is interpolated into the generated
+  # environment files, the source is also pulled into the guest's /nix/store
+  # image, so <nixpkgs> resolves offline. mkDefault so a VM layer can adjust it.
+  nix.nixPath = lib.mkDefault [ "nixpkgs=${pkgs.path}" ];
+
   # Minimal, headless, autologin on the serial console.
   services.getty.autologinUser = lib.mkDefault "root";
   documentation.enable = lib.mkDefault false;
