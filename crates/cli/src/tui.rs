@@ -90,8 +90,8 @@ const POPUP_WIDTH: u16 = 88;
 const MAX_PORT_FIELD: usize = 64;
 
 /// The sodabox logo (`assets/logo_120x256.png`), embedded for the Status
-/// panel: transmitted once over the kitty graphics protocol and placed over
-/// the panel's cells every frame (see [`detect_graphics`]).
+/// panel: transmitted over the kitty graphics protocol and placed over the
+/// panel's cells every frame (see [`detect_graphics`] and [`sync_logo`]).
 const LOGO_PNG: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../assets/logo_120x256.png"
@@ -982,13 +982,13 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Transmit the logo PNG once, base64-chunked over the graphics protocol
+/// Transmit the logo PNG, base64-chunked over the graphics protocol
 /// (`a=t` with an id, no placement yet — frames place it). `q=2` silences the
-/// acks; chunks stay well under any terminal's escape-length limit.
-fn transmit_logo() {
+/// acks; chunks stay well under any terminal's escape-length limit. Called
+/// by [`sync_logo`] on the first frame and after every resize.
+fn transmit_logo(out: &mut impl IoWrite) {
     let b64 = base64(LOGO_PNG);
     let bytes = b64.as_bytes();
-    let mut out = std::io::stdout();
     let mut pos = 0;
     let mut first = true;
     while pos < bytes.len() {
@@ -1042,6 +1042,24 @@ fn place_logo(out: &mut impl IoWrite, app: &mut App) {
         None => return,
     }
     let _ = out.flush();
+}
+
+/// Keep the terminal's copy of the logo in step with the frame just drawn.
+///
+/// ratatui clears the screen (ED 2, `ESC [ 2 J`) whenever the terminal
+/// changed size since the last frame, and a terminal clear reclaims every
+/// image with no placement — the logo included, placed or not. After such
+/// a clear the image data is gone, and the next placement would reference a
+/// missing image — which Ghostty answers with an `ENOENT` warning on every
+/// frame from then on. The guard re-transmits whenever the frame's area
+/// differs from the area the image was last sent for; `None` means not sent
+/// yet, so the first frame transmits.
+fn sync_logo(out: &mut impl IoWrite, app: &mut App, area: Rect) {
+    if app.logo_sent_area != Some(area) {
+        app.logo_sent_area = Some(area);
+        transmit_logo(out);
+    }
+    place_logo(out, app);
 }
 
 /// Free the transmitted logo on the way out — the uppercase `d=I` drops the
@@ -1164,6 +1182,11 @@ pub struct App {
     logo_place: Option<Rect>,
     /// Whether the terminal currently shows a logo placement.
     logo_placed: bool,
+    /// The terminal area the logo image was last (re-)transmitted for;
+    /// `None` = not transmitted yet. ratatui clears the screen (ED 2) on a
+    /// size change, which reclaims the image, so [`sync_logo`] re-transmits
+    /// whenever the drawn frame's area differs from this.
+    logo_sent_area: Option<Rect>,
     /// Set when the event stream closes (VM stopped).
     disconnected: bool,
     should_quit: bool,
@@ -1220,6 +1243,7 @@ impl App {
             graphics: false,
             logo_place: None,
             logo_placed: false,
+            logo_sent_area: None,
         }
     }
 
@@ -1606,12 +1630,10 @@ pub fn run(vm: &str) -> anyhow::Result<()> {
         // (ADR-0021); live events keep it current from here on.
         app.requests = fetch_requests(vm).await.unwrap_or_default();
         let mut terminal = ratatui::init();
-        // The Status logo: probe for the graphics protocol and, where it
-        // answers, transmit the PNG once — every frame places it.
+        // The Status logo: probe for the graphics protocol; where it
+        // answers, the first frame transmits the PNG and every frame
+        // places it — re-transmitting after any resize (see sync_logo).
         app.graphics = detect_graphics();
-        if app.graphics {
-            transmit_logo();
-        }
         let res = event_loop(&mut terminal, &mut app, stream).await;
         // Free the terminal's copy of the logo, on the screen that holds it.
         if app.graphics {
@@ -2147,13 +2169,13 @@ async fn event_loop(
 }
 
 /// Paint one frame and, when the terminal speaks the graphics protocol, put
-/// the logo image over the cells the frame reserved for it. Repeating the
-/// same placement id every frame lets the terminal swap it in place without
-/// flicker — and follow resizes.
+/// the logo image over the cells the frame reserved for it (see
+/// [`sync_logo`]). Repeating the same placement id every frame lets the
+/// terminal swap it in place without flicker.
 fn draw_frame(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
-    terminal.draw(|f| draw(f, app))?;
+    let frame = terminal.draw(|f| draw(f, app))?;
     if app.graphics {
-        place_logo(&mut std::io::stdout(), app);
+        sync_logo(&mut std::io::stdout(), app, frame.area);
     }
     Ok(())
 }
@@ -5117,6 +5139,40 @@ mod tests {
         // Nothing left to take down on the frames after that.
         assert_eq!(frame(&mut a, Tab::Network), "");
         assert!(frame(&mut a, Tab::Inference).contains("a=p,i=1,p=1"));
+    }
+
+    /// A resize makes ratatui clear the screen (ED 2), and a clear reclaims
+    /// the logo image — so the image is re-transmitted after every size
+    /// change and left alone when the area didn't change.
+    #[test]
+    fn the_logo_is_retransmitted_after_a_resize_clear() {
+        let mut a = app();
+        a.graphics = true;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| draw(f, &mut a)).unwrap();
+        let area = Rect::new(0, 0, 120, 24);
+
+        // First frame at this area: nothing transmitted yet — transmit, then
+        // place.
+        let mut out = Vec::new();
+        sync_logo(&mut out, &mut a, area);
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("a=t,i=1"));
+        assert!(s.contains("a=p,i=1,p=1"));
+
+        // Same area: no clear happened — no re-transmit, placement repeats.
+        let mut out = Vec::new();
+        sync_logo(&mut out, &mut a, area);
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("a=t,i=1"));
+        assert!(s.contains("a=p,i=1,p=1"));
+
+        // New area: ratatui cleared the screen and reclaimed the image —
+        // re-transmit before placing again.
+        let mut out = Vec::new();
+        sync_logo(&mut out, &mut a, Rect::new(0, 0, 100, 24));
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("a=t,i=1"));
     }
 
     #[test]
