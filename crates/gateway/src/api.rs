@@ -4,9 +4,14 @@
 //! URL at the gateway: `OPENAI_BASE_URL=http://inference.sodabox.internal/v1`
 //! or `OLLAMA_HOST=http://inference.sodabox.internal`.
 
+use std::collections::HashMap;
+
 use hyper::{Method, StatusCode};
 use serde_json::{json, Value};
+use sodabox_common::policy::ModelAlias;
 use sodabox_common::provider::ProviderApi;
+
+use crate::meta::TokenLimits;
 
 /// An API format, as seen by the guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,17 +180,27 @@ impl ErrorKind {
 }
 
 /// The model list for `api`: the VM's aliases, never the upstream names.
-pub fn model_list(api: Api, aliases: &[String]) -> Value {
+/// `limits` adds the provider's own token-limit fields per alias when it
+/// reports them ([`crate::meta`]); aliases without an entry get bare rows.
+pub fn model_list(api: Api, models: &[ModelAlias], limits: &HashMap<String, TokenLimits>) -> Value {
     match api {
         Api::Openai => json!({
             "object": "list",
-            "data": aliases.iter().map(|a| json!({
-                "id": a, "object": "model", "created": 0, "owned_by": "sodabox",
-            })).collect::<Vec<_>>(),
+            "data": models.iter().map(|m| {
+                let mut row = json!({
+                    "id": m.alias, "object": "model", "created": 0, "owned_by": "sodabox",
+                });
+                if let Some(fields) = limits.get(&m.alias) {
+                    row.as_object_mut()
+                        .expect("a JSON object is in object form")
+                        .extend(fields.clone());
+                }
+                row
+            }).collect::<Vec<_>>(),
         }),
         Api::Ollama => json!({
-            "models": aliases.iter().map(|a| json!({
-                "name": a, "model": a, "modified_at": "1970-01-01T00:00:00Z",
+            "models": models.iter().map(|m| json!({
+                "name": m.alias, "model": m.alias, "modified_at": "1970-01-01T00:00:00Z",
                 "size": 0, "digest": "", "details": {},
             })).collect::<Vec<_>>(),
         }),

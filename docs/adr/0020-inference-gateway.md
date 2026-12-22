@@ -149,8 +149,15 @@ and the path says which format they speak:
 
 Path prefixes (`/openai/...`) were dropped because Ollama clients take only a
 host (`OLLAMA_HOST`) and call `/api/...` at the root. The model lists return
-the VM's aliases, never upstream model names. When the Anthropic format is
-added, its `/v1/messages` path doesn't collide with these.
+the VM's aliases, never upstream model names. Their rows may also carry the
+provider's *own* token-limit fields (`max_model_len`, `context_length`,
+`context_window`, `max_output_tokens`, …, `limits`), proxied best-effort
+from the provider's model list and reused per provider for a few minutes: a
+provider that is offline, rejects the credential, or reports nothing leaves
+the row bare. The gateway holds no copy of its own and never enforces these
+values — clients such as omp use them to size their context, and a stale
+number is the provider's to fix. When the Anthropic format is added, its
+`/v1/messages` path doesn't collide with these.
 
 ### Reachability
 

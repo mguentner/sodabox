@@ -7,7 +7,7 @@
 //! fetched again on the next request.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sodabox_common::provider::{Auth, Provider};
@@ -15,9 +15,19 @@ use sodabox_common::provider::{Auth, Provider};
 /// How long a credential command may take.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
+/// Cloning shares the same cache: the gateway and the model-list proxy use
+/// one credential cache, so a key a provider rejects is dropped everywhere.
+#[derive(Clone)]
 pub struct Credentials {
-    cache: Mutex<HashMap<String, String>>,
+    cache: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Default for Credentials {
+    fn default() -> Self {
+        Self {
+            cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 impl Credentials {

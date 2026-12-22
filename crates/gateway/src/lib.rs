@@ -17,6 +17,7 @@ pub mod api;
 mod body;
 mod book;
 mod creds;
+pub mod meta;
 pub mod probe;
 pub mod usage;
 
@@ -36,7 +37,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Semaphore;
 
 use sodabox_common::event::{now_ts, Event, Tokens, Verdict};
-use sodabox_common::policy::VmPolicy;
+use sodabox_common::policy::{ModelAlias, VmPolicy};
 use sodabox_common::provider::{Provider, ProviderApi};
 use sodabox_common::quota::{Balances, Ledger};
 
@@ -99,6 +100,7 @@ struct Inner {
     providers: Arc<dyn Providers>,
     book: Mutex<QuotaBook>,
     creds: Credentials,
+    meta: meta::ModelMeta,
     events: Arc<dyn GatewayEvents>,
     client: reqwest::Client,
     permits: Arc<Semaphore>,
@@ -116,13 +118,16 @@ impl Gateway {
     ) -> Result<Gateway, String> {
         let book = QuotaBook::open(ledger).map_err(|e| format!("reading quota ledger: {e}"))?;
         let client = http_client()?;
+        let creds = Credentials::default();
+        let meta = meta::ModelMeta::new(providers.clone(), creds.clone());
         Ok(Gateway {
             inner: Arc::new(Inner {
                 vm: vm.to_string(),
                 policy: RwLock::new(policy.clone()),
                 providers,
                 book: Mutex::new(book),
-                creds: Credentials::default(),
+                creds,
+                meta,
                 events,
                 client,
                 permits: Arc::new(Semaphore::new(MAX_CONCURRENT)),
@@ -225,10 +230,11 @@ async fn handle(inner: Arc<Inner>, req: Request<Incoming>) -> Result<Response<Gw
         Route::Root => text_response(StatusCode::OK, "sodabox inference gateway\n"),
         Route::OpenaiModels | Route::OllamaTags => {
             let api = route.api();
-            json_response(
-                StatusCode::OK,
-                &api::model_list(api, &inner.aliases_for(api)),
-            )
+            let models = inner.models_for(api);
+            // The rows may carry the provider's own token limits; a provider
+            // that is offline or reports none leaves them bare.
+            let limits = inner.meta.limits_for(&models).await;
+            json_response(StatusCode::OK, &api::model_list(api, &models, &limits))
         }
         Route::OpenaiChat
         | Route::OpenaiResponses
@@ -264,8 +270,8 @@ async fn handle(inner: Arc<Inner>, req: Request<Incoming>) -> Result<Response<Gw
 }
 
 impl Inner {
-    /// The aliases a client of `api` can use.
-    fn aliases_for(&self, api: Api) -> Vec<String> {
+    /// The model aliases a client of `api` can use.
+    fn models_for(&self, api: Api) -> Vec<ModelAlias> {
         let models = match self.policy.read() {
             Ok(p) => p.models.clone(),
             Err(_) => return Vec::new(),
@@ -277,7 +283,6 @@ impl Inner {
                     .get(&m.provider)
                     .is_ok_and(|p| api.serves(p.spec.api))
             })
-            .map(|m| m.alias)
             .collect()
     }
 

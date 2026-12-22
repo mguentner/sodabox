@@ -269,6 +269,13 @@ const EMBEDDINGS_JSON: &str =
     "{\"data\":[{\"embedding\":[0.1,0.2],\"index\":0,\"object\":\"embedding\"}],\
 \"model\":\"text-embedding-3\",\"usage\":{\"prompt_tokens\":10,\"total_tokens\":10}}";
 
+// A provider's own model list when it reports token limits (vLLM spells the
+// window `max_model_len`; OpenAI's list endpoint reports none).
+const PROVIDER_MODELS_JSON: &str =
+    "{\"data\":[{\"id\":\"real-foo\",\"object\":\"model\",\"created\":0,\"owned_by\":\"up\",\
+\"max_model_len\":131072,\"limits\":{\"max_input_tokens\":122880,\"max_output_tokens\":8192},\
+\"max_completion_tokens\":4096},{\"id\":\"other\",\"object\":\"model\",\"created\":0}]}";
+
 // ---- tests ---------------------------------------------------------------
 
 #[tokio::test]
@@ -685,6 +692,9 @@ async fn responses_on_a_non_openai_alias_is_a_config_error() {
 
 #[tokio::test]
 async fn model_lists_show_aliases_for_their_api_only() {
+    // The mistral provider points at a local fake: listing models asks the
+    // providers for their own lists, and a test must not touch the network.
+    let up = Upstream::start(Reply::Body(200, "application/json", "{\"data\":[]}")).await;
     let h = harness(
         "lists",
         &policy(
@@ -692,7 +702,7 @@ async fn model_lists_show_aliases_for_their_api_only() {
              [[models]]\nalias = \"foo:13b\"\nprovider = \"local\"\nmodel = \"foo\"\n",
         ),
         vec![
-            provider("m", "mistral", "https://api.mistral.ai/v1", true),
+            provider("m", "mistral", &up.url("/v1"), true),
             provider("local", "ollama", "http://127.0.0.1:11434", false),
         ],
     )
@@ -703,6 +713,55 @@ async fn model_lists_show_aliases_for_their_api_only() {
     let tags = json_of(client().get(format!("{}/api/tags", h.base))).await;
     assert_eq!(tags["models"][0]["name"], "foo:13b");
     assert_eq!(tags["models"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn model_rows_proxy_the_providers_token_limits() {
+    let up = Upstream::start(Reply::Body(200, "application/json", PROVIDER_MODELS_JSON)).await;
+    let h = harness(
+        "models-meta",
+        &policy(
+            "[[models]]\nalias = \"foo\"\nprovider = \"up\"\nmodel = \"real-foo\"\ninitial_quota = 100\n",
+        ),
+        vec![provider("up", "openai", &up.url("/v1"), true)],
+    )
+    .await;
+
+    for _ in 0..2 {
+        let models = json_of(client().get(format!("{}/v1/models", h.base))).await;
+        let row = &models["data"][0];
+        assert_eq!(
+            row["id"], "foo",
+            "the guest sees the alias, never the upstream name"
+        );
+        assert_eq!(row["max_model_len"], 131072);
+        assert_eq!(row["limits"]["max_output_tokens"], 8192);
+        assert_eq!(row["max_completion_tokens"], 4096);
+    }
+    // The second listing is served from the cache: one upstream fetch.
+    let fetches = up
+        .requests()
+        .iter()
+        .filter(|s| s.path == "/v1/models")
+        .count();
+    assert_eq!(fetches, 1);
+}
+
+#[tokio::test]
+async fn offline_provider_leaves_model_rows_bare() {
+    let h = harness(
+        "models-offline",
+        &policy(
+            "[[models]]\nalias = \"foo\"\nprovider = \"up\"\nmodel = \"real-foo\"\ninitial_quota = 100\n",
+        ),
+        // Port 9 refuses instantly, like an offline provider.
+        vec![provider("up", "openai", "http://127.0.0.1:9", true)],
+    )
+    .await;
+    let models = json_of(client().get(format!("{}/v1/models", h.base))).await;
+    assert_eq!(models["data"].as_array().unwrap().len(), 1);
+    assert_eq!(models["data"][0]["id"], "foo");
+    assert!(models["data"][0].get("max_model_len").is_none());
 }
 
 #[tokio::test]
