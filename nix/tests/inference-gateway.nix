@@ -1,13 +1,16 @@
-# Integration test for the inference gateway (ADR-0020) against a real Ollama
-# server: services.ollama runs on the test VM with qwen3:0.6b loaded from the
-# nix store (./ollama-model.nix), and a real sodabox VM calls it through its
-# gateway the way a client in the guest would.
+# Integration test for the inference gateway (ADR-0020) against real servers:
+# services.ollama runs on the test VM with qwen3:0.6b loaded from the nix
+# store (./ollama-model.nix), and llama-server serves the same model from the
+# store in router mode; a real sodabox VM calls them through its gateway the
+# way a client in the guest would.
 #
-# It checks the whole path (guest → passt → TPROXY → gateway → Ollama), both
+# It checks the whole path (guest → passt → TPROXY → gateway → provider), both
 # API formats against a real server (Ollama's native API, and its
-# OpenAI-compatible /v1), that the tokens Ollama reports are booked to the
-# quota ledger, that a used-up quota is refused, that unlimited use is
-# unmetered, and that revoking access hides the gateway again.
+# OpenAI-compatible /v1), that the tokens the providers report are booked to
+# the quota ledger, that a used-up quota is refused, that unlimited use is
+# unmetered, that the gateway proxies llama.cpp's model-row metadata onto the
+# guest's rows (and only the limit fields), and that revoking access hides the
+# gateway again.
 #
 # Like persist-modes, the sodabox guest is prebuilt here (the test VM has no
 # network) and handed to sodabox through its SODABOX_NIX_BUILD seam. Needs
@@ -55,6 +58,32 @@ let
     base_url = "http://127.0.0.1:11434/v1"
     auth = { command = ["echo", "host-side-key"] }
   '';
+
+  # The GGUF inside the Ollama layout ollama-model.nix fetched (the manifest's
+  # model layer). The digest is pinned by the derivation's recursive hash, so
+  # a tag that moves upstream fails the build instead of silently changing
+  # the test.
+  gguf = "${model}/blobs/sha256-7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa";
+
+  # llama.cpp's router mode (no -m: models load on demand) lists models from
+  # a preset INI; each row then carries the trained context window. In
+  # classic -m mode /v1/models nests the window under `meta` instead, and the
+  # gateway — which proxies the top-level limit fields only — would leave the
+  # row bare.
+  llamaPreset = pkgs.writeText "models.ini" ''
+    [qwen3-0.6b]
+    model = ${gguf}
+  '';
+
+  # llama.cpp as an OpenAI-compatible provider. No API key is set on the
+  # server, so the credential command's value is ignored — the credential
+  # path runs anyway, like the Ollama provider above.
+  llamaProvider = pkgs.writeText "llama.toml" ''
+    description = "llama.cpp on the test VM, OpenAI-compatible API"
+    api = "openai"
+    base_url = "http://127.0.0.1:8080/v1"
+    auth = { command = ["echo", "host-side-key"] }
+  '';
 in
 {
   name = "sodabox-inference-gateway";
@@ -63,7 +92,7 @@ in
     virtualisation = {
       memorySize = 6144;
       cores = 4;
-      diskSize = 4096;
+      diskSize = 6144;
     };
     boot.kernelModules = [
       "kvm-amd"
@@ -86,6 +115,21 @@ in
         ${model}/manifests/registry.ollama.ai/library/qwen3/0.6b \
         "$OLLAMA_MODELS"/manifests/registry.ollama.ai/library/qwen3/0.6b
     '';
+
+    # The same model again, served by llama.cpp in router mode: its /v1/models
+    # lists the model with the trained context window, which the meta subtest
+    # checks the gateway proxies onto the guest's row.
+    systemd.services.llama-server = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig = {
+        ExecStart = ''
+          ${lib.getExe' pkgs.llama-cpp "llama-server"} \
+            --models-preset ${llamaPreset} \
+            --host 127.0.0.1 --port 8080
+        '';
+      };
+    };
 
     users.users.alice = {
       isNormalUser = true;
@@ -155,8 +199,25 @@ in
         tags = json.loads(machine.succeed("curl -sf http://127.0.0.1:11434/api/tags"))
         assert [m["name"] for m in tags["models"]] == ["qwen3:0.6b"], tags
 
+    with subtest("llama.cpp lists qwen3:0.6b with its trained context window"):
+        machine.wait_for_unit("llama-server.service")
+        machine.wait_for_open_port(8080)
+        # The router reads the window from the GGUF header without loading
+        # the model; it is there once the port answers, but do not race it.
+        machine.wait_until_succeeds(
+            "curl -sf http://127.0.0.1:8080/v1/models | grep -q context_length",
+            timeout=60,
+        )
+        up = json.loads(machine.succeed("curl -sf http://127.0.0.1:8080/v1/models"))
+        uprow = next(m for m in up["data"] if m["id"] == "qwen3-0.6b")
+        assert uprow["context_length"] > 0, uprow
+
     with subtest("set up a VM with the gateway"):
-        for name, src in [("ollama", "${ollamaProvider}"), ("ollama-openai", "${ollamaOpenaiProvider}")]:
+        for name, src in [
+            ("ollama", "${ollamaProvider}"),
+            ("ollama-openai", "${ollamaOpenaiProvider}"),
+            ("llama", "${llamaProvider}"),
+        ]:
             machine.succeed(
                 f"runuser -u alice -- install -D -m 0644 {src}"
                 f" /home/alice/.config/sodabox/providers/{name}.toml"
@@ -167,6 +228,7 @@ in
         sb("model add qwen ollama/qwen3:0.6b --initial-quota 100k")
         sb("model add qwen-oa ollama-openai/qwen3:0.6b --initial-quota 100k")
         sb("model add tiny ollama/qwen3:0.6b --initial-quota 1")
+        sb("model add qwen-llama llama/qwen3-0.6b --initial-quota 100k")
         machine.succeed(f"sb start {VM} --net >/tmp/start.log 2>&1")
         machine.wait_until_succeeds(f"sb ssh {VM} -- true", timeout=900)
 
@@ -175,7 +237,26 @@ in
         tags = json.loads(guest(f"curl -sf {URL}/api/tags"))
         assert sorted(m["name"] for m in tags["models"]) == ["qwen", "tiny"], tags
         models = json.loads(guest(f"curl -sf {URL}/v1/models"))
-        assert [m["id"] for m in models["data"]] == ["qwen-oa"], models
+        assert [m["id"] for m in models["data"]] == ["qwen-oa", "qwen-llama"], models
+
+    with subtest("the model rows carry the providers' metadata, and only that"):
+        models = json.loads(guest(f"curl -sf {URL}/v1/models"))
+        rows = {m["id"]: m for m in models["data"]}
+        # llama.cpp's router reports the trained window; the gateway proxies
+        # it onto the row, keeps its own id and owned_by, and lets none of
+        # llama.cpp's other fields (aliases, status, architecture, …) through.
+        row = rows["qwen-llama"]
+        assert row["context_length"] == uprow["context_length"], (row, uprow)
+        assert set(row) == {"id", "object", "created", "owned_by", "context_length"}, row
+        assert row["owned_by"] == "sodabox", row
+        # Ollama reports no standard limit fields on either API, so its rows
+        # stay bare: the gateway proxies what a provider says, never invents.
+        limit_fields = ("max_model_len", "context_length", "context_window",
+                        "max_output_tokens", "max_completion_tokens", "max_tokens", "limits")
+        assert all(f not in rows["qwen-oa"] for f in limit_fields), rows["qwen-oa"]
+        tags = json.loads(guest(f"curl -sf {URL}/api/tags"))
+        for t in tags["models"]:
+            assert set(t) == {"name", "model", "modified_at", "size", "digest", "details"}, t
 
     with subtest("ollama native chat, not streamed"):
         body = chat("qwen") | {"stream": False, "think": False, "options": {"num_predict": 8}}
