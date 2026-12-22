@@ -230,33 +230,36 @@ async fn handle(inner: Arc<Inner>, req: Request<Incoming>) -> Result<Response<Gw
                 &api::model_list(api, &inner.aliases_for(api)),
             )
         }
-        Route::OpenaiChat | Route::OllamaChat | Route::OllamaGenerate => {
-            match inner.clone().forward(route, req, started).await {
-                Ok(resp) => resp,
-                Err(r) => {
-                    let api = route.api();
-                    let status = r.kind.status(api);
-                    if let Some(alias) = &r.alias {
-                        inner.events.emit(Event::Inference {
-                            ts: now_ts(),
-                            verdict: match r.kind {
-                                ErrorKind::Upstream(_) => Verdict::Allowed,
-                                _ => Verdict::Blocked,
-                            },
-                            api: api.name().to_string(),
-                            alias: alias.clone(),
-                            provider: None,
-                            model: None,
-                            status: status.as_u16(),
-                            tokens: Tokens::default(),
-                            complete: true,
-                            latency_ms: started.elapsed().as_millis() as u64,
-                        });
-                    }
-                    error_response(api, r.kind, &r.message)
+        Route::OpenaiChat
+        | Route::OpenaiResponses
+        | Route::OpenaiResponsesCompact
+        | Route::OpenaiEmbeddings
+        | Route::OllamaChat
+        | Route::OllamaGenerate => match inner.clone().forward(route, req, started).await {
+            Ok(resp) => resp,
+            Err(r) => {
+                let api = route.api();
+                let status = r.kind.status(api);
+                if let Some(alias) = &r.alias {
+                    inner.events.emit(Event::Inference {
+                        ts: now_ts(),
+                        verdict: match r.kind {
+                            ErrorKind::Upstream(_) => Verdict::Allowed,
+                            _ => Verdict::Blocked,
+                        },
+                        api: api.name().to_string(),
+                        alias: alias.clone(),
+                        provider: None,
+                        model: None,
+                        status: status.as_u16(),
+                        tokens: Tokens::default(),
+                        complete: true,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                    });
                 }
+                error_response(api, r.kind, &r.message)
             }
-        }
+        },
     })
 }
 
@@ -349,12 +352,32 @@ impl Inner {
             )
             .alias(&name));
         }
+        // The Responses API (create and compact) is an OpenAI-format surface
+        // that Mistral doesn't speak, so `serves` alone doesn't cover the
+        // routes.
+        if matches!(
+            route,
+            Route::OpenaiResponses | Route::OpenaiResponsesCompact
+        ) && provider.spec.api != ProviderApi::Openai
+        {
+            return Err(Refusal::new(
+                ErrorKind::Config,
+                format!(
+                    "model '{name}' uses provider '{}' ({} API), which has no Responses API",
+                    provider.name, provider.spec.api
+                ),
+            )
+            .alias(&name));
+        }
 
         self.check_quota(&name, alias.initial_quota.unwrap_or(0), metered)?;
 
         body["model"] = Value::String(alias.model.clone());
         let streams = route.streams(&body);
-        if streams && provider.spec.api == ProviderApi::Openai {
+        // Only Chat Completions needs the option: Mistral reports usage
+        // without being asked, and the Responses API reports it in its
+        // `response.completed` event on its own.
+        if streams && route == Route::OpenaiChat && provider.spec.api == ProviderApi::Openai {
             request_stream_usage(&mut body);
         }
 
@@ -408,11 +431,18 @@ impl Inner {
         }
 
         let content_type = resp.headers().get(CONTENT_TYPE).cloned();
-        let framing = match (api, streams) {
-            (Api::Openai, true) => Framing::OpenaiSse,
-            (Api::Openai, false) => Framing::OpenaiJson,
-            (Api::Ollama, true) => Framing::OllamaNdjson,
-            (Api::Ollama, false) => Framing::OllamaJson,
+        let framing = match (route, streams) {
+            (Route::OpenaiChat, true) => Framing::OpenaiSse,
+            (Route::OpenaiChat, false) => Framing::OpenaiJson,
+            (Route::OpenaiResponses, true) => Framing::ResponsesSse,
+            (Route::OpenaiResponses, false) => Framing::ResponsesJson,
+            // Compact has no `stream` field and always answers with one JSON
+            // body; embeddings likewise.
+            (Route::OpenaiResponsesCompact, _) => Framing::ResponsesJson,
+            (Route::OpenaiEmbeddings, _) => Framing::OpenaiJson,
+            (Route::OllamaChat | Route::OllamaGenerate, true) => Framing::OllamaNdjson,
+            (Route::OllamaChat | Route::OllamaGenerate, false) => Framing::OllamaJson,
+            _ => unreachable!("only request routes are forwarded"),
         };
         let me = self.clone();
         let provider_name = provider.name.clone();

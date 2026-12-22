@@ -241,6 +241,34 @@ data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,
 \"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n\
 data: [DONE]\n\n";
 
+// The Responses API reports usage in its terminal event, with different field
+// names than Chat Completions.
+const RESPONSES_SSE: &str = "event: response.created\n\
+data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"usage\":null}}\n\n\
+event: response.output_text.delta\n\
+data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n\
+event: response.completed\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\
+\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\
+\"cache_write_tokens\":0},\"output_tokens\":20,\
+\"output_tokens_details\":{\"reasoning_tokens\":5},\"total_tokens\":120}}}\n\n";
+
+const RESPONSES_JSON: &str =
+    "{\"id\":\"resp_1\",\"object\":\"response\",\"usage\":{\"input_tokens\":30,\
+\"input_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":0},\
+\"output_tokens\":12,\"output_tokens_details\":{\"reasoning_tokens\":0},\
+\"total_tokens\":42}}";
+
+// A compact call answers with one compacted Response object, usage included.
+const COMPACT_JSON: &str = "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\
+\"usage\":{\"input_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":0,\
+\"cache_write_tokens\":0},\"output_tokens\":8,\
+\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":58}}";
+
+const EMBEDDINGS_JSON: &str =
+    "{\"data\":[{\"embedding\":[0.1,0.2],\"index\":0,\"object\":\"embedding\"}],\
+\"model\":\"text-embedding-3\",\"usage\":{\"prompt_tokens\":10,\"total_tokens\":10}}";
+
 // ---- tests ---------------------------------------------------------------
 
 #[tokio::test]
@@ -296,6 +324,160 @@ async fn openai_stream_rewrites_model_swaps_auth_and_books_usage() {
     // 1000 initial − (100 − 40 cached + 20).
     assert_eq!(balance(&h, "foo"), 920);
     assert_eq!(h.gateway.balances().unwrap()["foo"].balance, 920);
+}
+
+#[tokio::test]
+async fn responses_stream_rewrites_model_and_books_usage() {
+    let up = Upstream::start(Reply::Body(200, "text/event-stream", RESPONSES_SSE)).await;
+    let h = harness(
+        "responses",
+        &policy(
+            "[[models]]\nalias = \"foo\"\nprovider = \"up\"\nmodel = \"real-foo\"\ninitial_quota = 1000\n",
+        ),
+        vec![provider("up", "openai", &up.url("/v1"), true)],
+    )
+    .await;
+
+    let (status, body) = post(
+        &h,
+        "/v1/responses",
+        json!({"model": "foo", "input": "hi", "stream": true}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, RESPONSES_SSE, "the stream passes through unchanged");
+
+    let seen = &up.requests()[0];
+    assert_eq!(seen.path, "/v1/responses");
+    assert_eq!(seen.body["model"], "real-foo");
+    assert!(
+        seen.body.get("stream_options").is_none(),
+        "the Responses API reports usage on its own"
+    );
+    assert_eq!(seen.headers["authorization"], "Bearer sk-test");
+    assert!(
+        seen.headers.get("x-api-key").is_none(),
+        "client auth headers are dropped"
+    );
+
+    let ev = h
+        .events
+        .wait_for(|e| matches!(e, Event::Inference { status: 200, .. }))
+        .await;
+    let Event::Inference {
+        tokens,
+        complete,
+        model,
+        ..
+    } = ev
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (
+            tokens.input,
+            tokens.output,
+            tokens.cache_read,
+            tokens.reasoning
+        ),
+        (100, 20, 40, 5)
+    );
+    assert!(complete);
+    assert_eq!(model.as_deref(), Some("real-foo"));
+    // 1000 initial − (100 − 40 cached + 20).
+    assert_eq!(balance(&h, "foo"), 920);
+}
+
+#[tokio::test]
+async fn responses_non_stream_books_usage() {
+    let up = Upstream::start(Reply::Body(200, "application/json", RESPONSES_JSON)).await;
+    let h = harness(
+        "responses-json",
+        &policy(
+            "[[models]]\nalias = \"foo\"\nprovider = \"up\"\nmodel = \"real-foo\"\ninitial_quota = 1000\n",
+        ),
+        vec![provider("up", "openai", &up.url("/v1"), true)],
+    )
+    .await;
+
+    let (status, _) = post(&h, "/v1/responses", json!({"model": "foo", "input": "hi"})).await;
+    assert_eq!(status, 200);
+    let seen = &up.requests()[0];
+    assert_eq!(seen.path, "/v1/responses");
+    assert_eq!(seen.body["model"], "real-foo");
+    assert!(seen.body.get("stream").is_none());
+
+    h.events
+        .wait_for(|e| matches!(e, Event::Inference { status: 200, .. }))
+        .await;
+    // 1000 initial − (30 + 12).
+    assert_eq!(balance(&h, "foo"), 958);
+}
+
+#[tokio::test]
+async fn responses_compact_rewrites_model_and_books_usage() {
+    let up = Upstream::start(Reply::Body(200, "application/json", COMPACT_JSON)).await;
+    let h = harness(
+        "responses-compact",
+        &policy(
+            "[[models]]\nalias = \"foo\"\nprovider = \"up\"\nmodel = \"real-foo\"\ninitial_quota = 1000\n",
+        ),
+        vec![provider("up", "openai", &up.url("/v1"), true)],
+    )
+    .await;
+
+    let (status, body) = post(
+        &h,
+        "/v1/responses/compact",
+        json!({"model": "foo", "input": []}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, COMPACT_JSON, "the body passes through unchanged");
+
+    let seen = &up.requests()[0];
+    assert_eq!(seen.path, "/v1/responses/compact");
+    assert_eq!(seen.body["model"], "real-foo");
+    assert!(
+        seen.body.get("stream_options").is_none(),
+        "compact is not a chat completions call"
+    );
+
+    let ev = h
+        .events
+        .wait_for(|e| matches!(e, Event::Inference { status: 200, .. }))
+        .await;
+    let Event::Inference { tokens, .. } = ev else {
+        unreachable!()
+    };
+    assert_eq!((tokens.input, tokens.output), (50, 8));
+    // 1000 initial − (50 + 8).
+    assert_eq!(balance(&h, "foo"), 942);
+}
+
+#[tokio::test]
+async fn embeddings_book_usage() {
+    let up = Upstream::start(Reply::Body(200, "application/json", EMBEDDINGS_JSON)).await;
+    let h = harness(
+        "embeddings",
+        &policy(
+            "[[models]]\nalias = \"emb\"\nprovider = \"up\"\nmodel = \"real-emb\"\ninitial_quota = 1000\n",
+        ),
+        vec![provider("up", "openai", &up.url("/v1"), true)],
+    )
+    .await;
+
+    let (status, _) = post(&h, "/v1/embeddings", json!({"model": "emb", "input": "hi"})).await;
+    assert_eq!(status, 200);
+    let seen = &up.requests()[0];
+    assert_eq!(seen.path, "/v1/embeddings");
+    assert_eq!(seen.body["model"], "real-emb");
+
+    h.events
+        .wait_for(|e| matches!(e, Event::Inference { status: 200, .. }))
+        .await;
+    // 1000 initial − 10 prompt tokens.
+    assert_eq!(balance(&h, "emb"), 990);
 }
 
 #[tokio::test]
@@ -473,6 +655,32 @@ async fn alias_on_the_wrong_api_is_a_config_error() {
     let (status, body) = post(&h, "/v1/chat/completions", json!({"model": "foo"})).await;
     assert_eq!(status, 500);
     assert!(body.contains("can't serve openai requests"), "{body}");
+}
+
+#[tokio::test]
+async fn responses_on_a_non_openai_alias_is_a_config_error() {
+    // Mistral serves Chat Completions but has no Responses API, so an alias
+    // on a Mistral provider is refused on the /v1/responses route.
+    let h = harness(
+        "responses-wrong-api",
+        &policy(
+            "[[models]]\nalias = \"big\"\nprovider = \"m\"\nmodel = \"mistral-large-latest\"\ninitial_quota = 10\n",
+        ),
+        vec![provider("m", "mistral", "http://127.0.0.1:9", true)],
+    )
+    .await;
+    let (status, body) = post(&h, "/v1/responses", json!({"model": "big", "input": "hi"})).await;
+    assert_eq!(status, 500);
+    assert!(body.contains("has no Responses API"), "{body}");
+    // Compact is part of the same Responses surface.
+    let (status, body) = post(
+        &h,
+        "/v1/responses/compact",
+        json!({"model": "big", "input": []}),
+    )
+    .await;
+    assert_eq!(status, 500);
+    assert!(body.contains("has no Responses API"), "{body}");
 }
 
 #[tokio::test]

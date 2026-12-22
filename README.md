@@ -297,6 +297,12 @@ curl http://inference.sodabox.internal/v1/chat/completions \
   }'
 ```
 
+The OpenAI Responses API is served the same way at `POST /v1/responses` and
+`POST /v1/responses/compact` (remote compaction), for clients like Codex and
+omp that speak it, and embeddings at `POST /v1/embeddings`. Only
+`openai`-format providers can serve the Responses routes; an alias on another
+provider is refused there.
+
 ### Profile
 
 To reuse a setup, put it in a profile

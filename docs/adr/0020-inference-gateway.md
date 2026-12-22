@@ -126,11 +126,16 @@ The first pass (branch `token-gateway`) serves:
   OpenRouter, vLLM, Ollama's `/v1`, …) and `mistral` providers.
 - **Ollama's native API**, for `ollama` providers.
 
-The Anthropic Messages API and the OpenAI Responses API come later. A second
-pass added profiles carrying `[[models]]`, the TUI's Inference tab and
-`soda provider test`. Claude Code keeps its subscription login and direct
-egress for now; the gateway can't carry OAuth logins (see *Risks & open
-questions*).
+The Anthropic Messages API comes later. A second pass added profiles carrying
+`[[models]]`, the TUI's Inference tab and `soda provider test`; a third pass
+added the OpenAI Responses surface — `POST /v1/responses` and
+`POST /v1/responses/compact` (remote compaction, as omp uses it) — served by
+`openai` providers only, since Mistral has no Responses API; their usage is
+read from the `response.completed` event (compact answers with one JSON
+body), so no request option is injected. The same pass added
+`POST /v1/embeddings`, which `openai` and `mistral` providers both serve.
+Claude Code keeps its subscription login and direct egress for now; the
+gateway can't carry OAuth logins (see *Risks & open questions*).
 
 **Routing is by path, without prefixes.** Clients keep their usual base URL,
 and the path says which format they speak:
@@ -138,6 +143,8 @@ and the path says which format they speak:
 | Path | Format | Served by providers with `api =` |
 |---|---|---|
 | `POST /v1/chat/completions`, `GET /v1/models` | OpenAI | `openai`, `mistral` |
+| `POST /v1/responses`, `POST /v1/responses/compact` | OpenAI (Responses) | `openai` |
+| `POST /v1/embeddings` | OpenAI | `openai`, `mistral` |
 | `POST /api/chat`, `POST /api/generate`, `GET /api/tags` | Ollama | `ollama` |
 
 Path prefixes (`/openai/...`) were dropped because Ollama clients take only a
@@ -364,9 +371,10 @@ in the event log.
     requests are left as they are.
   - **Ollama:** `prompt_eval_count`/`eval_count` on the `done: true` object.
   - **Non-streamed responses:** the same fields in the body.
+  - **Responses:** the `response.completed` (or `response.incomplete`) event
+    carries the response with its `usage`; no request option is needed.
   - **Later formats:** Anthropic reports input and cache usage in
-    `message_start` and output in `message_delta`; OpenAI Responses in
-    `response.completed`.
+    `message_start` and output in `message_delta`.
 - **Responses that end without usage are booked at an estimate.** Every API
   in scope reports usage only at the very end of a response. A stream cut off
   before that (the client went away, or a provider that sends no usage) would

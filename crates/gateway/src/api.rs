@@ -44,6 +44,12 @@ pub enum Route {
     OpenaiModels,
     /// `POST /v1/chat/completions`.
     OpenaiChat,
+    /// `POST /v1/responses`: the OpenAI Responses API.
+    OpenaiResponses,
+    /// `POST /v1/responses/compact`: OpenAI remote compaction.
+    OpenaiResponsesCompact,
+    /// `POST /v1/embeddings`.
+    OpenaiEmbeddings,
     /// `GET /api/tags`.
     OllamaTags,
     /// `POST /api/chat`.
@@ -59,6 +65,9 @@ impl Route {
             (&Method::GET | &Method::HEAD, "") => Route::Root,
             (&Method::GET, "/v1/models") => Route::OpenaiModels,
             (&Method::POST, "/v1/chat/completions") => Route::OpenaiChat,
+            (&Method::POST, "/v1/responses") => Route::OpenaiResponses,
+            (&Method::POST, "/v1/responses/compact") => Route::OpenaiResponsesCompact,
+            (&Method::POST, "/v1/embeddings") => Route::OpenaiEmbeddings,
             (&Method::GET, "/api/tags") => Route::OllamaTags,
             (&Method::POST, "/api/chat") => Route::OllamaChat,
             (&Method::POST, "/api/generate") => Route::OllamaGenerate,
@@ -77,7 +86,12 @@ impl Route {
 
     pub fn api(self) -> Api {
         match self {
-            Route::Root | Route::OpenaiModels | Route::OpenaiChat => Api::Openai,
+            Route::Root
+            | Route::OpenaiModels
+            | Route::OpenaiChat
+            | Route::OpenaiResponses
+            | Route::OpenaiResponsesCompact
+            | Route::OpenaiEmbeddings => Api::Openai,
             Route::OllamaTags | Route::OllamaChat | Route::OllamaGenerate => Api::Ollama,
         }
     }
@@ -87,6 +101,9 @@ impl Route {
     pub fn upstream_path(self) -> Option<&'static str> {
         match self {
             Route::OpenaiChat => Some("/chat/completions"),
+            Route::OpenaiResponses => Some("/responses"),
+            Route::OpenaiResponsesCompact => Some("/responses/compact"),
+            Route::OpenaiEmbeddings => Some("/embeddings"),
             Route::OllamaChat => Some("/api/chat"),
             Route::OllamaGenerate => Some("/api/generate"),
             _ => None,
@@ -191,7 +208,21 @@ mod tests {
         );
         assert_eq!(Route::find(&Method::GET, "/"), Some(Route::Root));
         assert_eq!(Route::find(&Method::GET, "/v1/chat/completions"), None);
-        assert_eq!(Route::find(&Method::POST, "/v1/responses"), None);
+        assert_eq!(
+            Route::find(&Method::POST, "/v1/responses"),
+            Some(Route::OpenaiResponses)
+        );
+        // Only the create and compact calls are served; the management
+        // endpoints are not.
+        assert_eq!(Route::find(&Method::GET, "/v1/responses"), None);
+        assert_eq!(
+            Route::find(&Method::POST, "/v1/responses/compact"),
+            Some(Route::OpenaiResponsesCompact)
+        );
+        assert_eq!(
+            Route::find(&Method::POST, "/v1/embeddings"),
+            Some(Route::OpenaiEmbeddings)
+        );
         assert_eq!(Route::api_of_path("/api/pull"), Api::Ollama);
     }
 
@@ -208,6 +239,7 @@ mod tests {
     fn streaming_defaults_differ_per_api() {
         assert!(!Route::OpenaiChat.streams(&json!({})));
         assert!(Route::OpenaiChat.streams(&json!({"stream": true})));
+        assert!(Route::OpenaiResponses.streams(&json!({"stream": true})));
         assert!(Route::OllamaChat.streams(&json!({})));
         assert!(!Route::OllamaGenerate.streams(&json!({"stream": false})));
     }

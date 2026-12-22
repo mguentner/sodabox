@@ -6,6 +6,9 @@
 //! - OpenAI-compatible SSE (`data: {…}` lines): a chunk with a non-null
 //!   `usage` object, normally the last one. OpenAI only sends it when the
 //!   request sets `stream_options.include_usage`; Mistral sends it anyway.
+//! - OpenAI Responses SSE: the terminal `response.completed` (or
+//!   `response.incomplete`) event carries the response with its `usage`; no
+//!   request option makes the provider report it.
 //! - Ollama NDJSON: the line with `"done": true` carries `prompt_eval_count`
 //!   and `eval_count`.
 //! - Non-streamed responses: the whole body is one JSON object with the same
@@ -33,6 +36,10 @@ pub enum Framing {
     OpenaiSse,
     /// One OpenAI-compatible JSON object.
     OpenaiJson,
+    /// OpenAI Responses server-sent events (`response.*` events).
+    ResponsesSse,
+    /// One Responses API response object (non-streamed).
+    ResponsesJson,
     /// Ollama newline-delimited JSON.
     OllamaNdjson,
     /// One Ollama JSON object.
@@ -64,7 +71,10 @@ impl UsageScanner {
 
     /// Feed the next chunk of the response body.
     pub fn feed(&mut self, mut data: &[u8]) {
-        if matches!(self.framing, Framing::OpenaiJson | Framing::OllamaJson) {
+        if matches!(
+            self.framing,
+            Framing::OpenaiJson | Framing::ResponsesJson | Framing::OllamaJson
+        ) {
             if self.buf.len() + data.len() <= MAX_BODY {
                 self.buf.extend_from_slice(data);
             } else {
@@ -104,6 +114,11 @@ impl UsageScanner {
                 Framing::OpenaiJson => {
                     if let Ok(v) = serde_json::from_slice::<Value>(&rest) {
                         self.tokens = openai_usage(&v).or(self.tokens);
+                    }
+                }
+                Framing::ResponsesJson => {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&rest) {
+                        self.tokens = responses_usage(&v).or(self.tokens);
                     }
                 }
                 Framing::OllamaJson => {
@@ -149,6 +164,28 @@ impl UsageScanner {
                     }
                 }
             }
+            Framing::ResponsesSse => {
+                let Some(payload) = line.strip_prefix(b"data:") else {
+                    return;
+                };
+                let payload = trim(payload);
+                if payload == b"[DONE]" {
+                    return;
+                }
+                if let Ok(v) = serde_json::from_slice::<Value>(payload) {
+                    // Every `*.delta` event carries a piece of the output;
+                    // the terminal events carry the usage.
+                    if v.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.ends_with(".delta"))
+                    {
+                        self.chunks += 1;
+                    }
+                    if let Some(t) = responses_usage(&v) {
+                        self.tokens = Some(t);
+                    }
+                }
+            }
             Framing::OllamaNdjson => {
                 if let Ok(v) = serde_json::from_slice::<Value>(line) {
                     if v.get("done").and_then(Value::as_bool) == Some(false) {
@@ -159,7 +196,7 @@ impl UsageScanner {
                     }
                 }
             }
-            Framing::OpenaiJson | Framing::OllamaJson => {}
+            Framing::OpenaiJson | Framing::ResponsesJson | Framing::OllamaJson => {}
         }
     }
 }
@@ -197,6 +234,25 @@ pub fn openai_usage(v: &Value) -> Option<Tokens> {
         output: count(u, &["completion_tokens"]),
         reasoning: count(u, &["completion_tokens_details", "reasoning_tokens"]),
         cache_read: count(u, &["prompt_tokens_details", "cached_tokens"]),
+        estimated: false,
+    })
+}
+
+/// `usage` of a Responses API response, if this is one. The terminal stream
+/// events (`response.completed`, `response.incomplete`) nest it under
+/// `response`; a non-streamed body carries it at the top level. The field
+/// names differ from Chat Completions' (`input_tokens`, not `prompt_tokens`).
+pub fn responses_usage(v: &Value) -> Option<Tokens> {
+    let u = v
+        .get("response")
+        .and_then(|r| r.get("usage"))
+        .or_else(|| v.get("usage"))
+        .filter(|u| u.is_object())?;
+    Some(Tokens {
+        input: count(u, &["input_tokens"]),
+        output: count(u, &["output_tokens"]),
+        reasoning: count(u, &["output_tokens_details", "reasoning_tokens"]),
+        cache_read: count(u, &["input_tokens_details", "cached_tokens"]),
         estimated: false,
     })
 }
@@ -242,6 +298,51 @@ data: [DONE]\n\n";
 
     const OLLAMA_NDJSON: &str = "{\"model\":\"m\",\"message\":{\"content\":\"Hi\"},\"done\":false}\n\
 {\"model\":\"m\",\"message\":{\"content\":\"\"},\"done\":true,\"prompt_eval_count\":26,\"eval_count\":290}\n";
+
+    const RESPONSES_SSE: &str = "event: response.created\n\
+data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"usage\":null}}\n\n\
+event: response.output_text.delta\n\
+data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n\
+event: response.completed\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\
+\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\
+\"cache_write_tokens\":0},\"output_tokens\":20,\
+\"output_tokens_details\":{\"reasoning_tokens\":5},\"total_tokens\":120}}}\n\n";
+
+    #[test]
+    fn responses_usage_on_the_completed_event() {
+        for n in [1, 7, 64, 4096] {
+            let t = scan(Framing::ResponsesSse, RESPONSES_SSE, n).unwrap();
+            assert_eq!(
+                (t.input, t.output, t.cache_read, t.reasoning),
+                (100, 20, 40, 5)
+            );
+            assert_eq!(t.metered(), 80);
+        }
+    }
+
+    #[test]
+    fn responses_delta_events_count_as_chunks() {
+        let mut s = UsageScanner::new(Framing::ResponsesSse);
+        s.feed(RESPONSES_SSE.as_bytes());
+        s.finish();
+        // One output_text delta; the created and completed events don't count.
+        assert_eq!(s.chunks(), 1);
+    }
+
+    #[test]
+    fn responses_non_streamed_body() {
+        let body = r#"{"id":"resp_1","usage":{"input_tokens":5,"output_tokens":7,"input_tokens_details":{"cached_tokens":2},"output_tokens_details":{"reasoning_tokens":1}}}"#;
+        let t = scan(Framing::ResponsesJson, body, 3).unwrap();
+        assert_eq!((t.input, t.output, t.cache_read, t.reasoning), (5, 7, 2, 1));
+    }
+
+    #[test]
+    fn embeddings_usage_is_the_chat_completions_shape() {
+        let body = r#"{"data":[{"embedding":[0.1,0.2],"index":0,"object":"embedding"}],"usage":{"prompt_tokens":10,"total_tokens":10}}"#;
+        let t = scan(Framing::OpenaiJson, body, 7).unwrap();
+        assert_eq!((t.input, t.output), (10, 0));
+    }
 
     #[test]
     fn openai_sse_usage_in_any_chunking() {
@@ -292,6 +393,9 @@ data: [DONE]\n\n";
         let cut = &OPENAI_SSE[..OPENAI_SSE.find("data: {\"choices\":[],").unwrap()];
         assert_eq!(scan(Framing::OpenaiSse, cut, 16), None);
         assert_eq!(scan(Framing::OpenaiJson, "{not json", 4), None);
+        // Same for a Responses stream cut off before its terminal event.
+        let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+        assert_eq!(scan(Framing::ResponsesSse, delta, 4), None);
     }
 
     #[test]
