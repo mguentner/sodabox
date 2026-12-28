@@ -250,7 +250,7 @@ fn provider_test(name: &str, model: Option<&str>) -> anyhow::Result<()> {
         "  {:<11} ok: {} in {} ms",
         "endpoint", probe.status, probe.latency_ms
     );
-    let mut shown: Vec<&str> = probe.models.iter().map(String::as_str).collect();
+    let mut shown: Vec<&str> = probe.models.iter().map(|m| m.id.as_str()).collect();
     shown.sort_unstable();
     let more = shown.len().saturating_sub(MODELS_SHOWN);
     shown.truncate(MODELS_SHOWN);
@@ -266,7 +266,7 @@ fn provider_test(name: &str, model: Option<&str>) -> anyhow::Result<()> {
         shown.join(", ")
     );
     if let Some(m) = model {
-        if probe.models.iter().any(|x| x == m) {
+        if probe.models.iter().any(|x| x.id == m) {
             println!("  {:<11} '{m}' is offered", "model");
         } else {
             println!("  {:<11} '{m}' is NOT offered", "model");

@@ -877,9 +877,15 @@ async fn probe_lists_models_with_the_credential() {
     assert!(probe.credential);
     assert_eq!(probe.status, 200);
     assert_eq!(
-        probe.models,
+        probe
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
         vec!["mistral-large-latest", "mistral-small-latest"]
     );
+    // Rows that report no metadata stay bare.
+    assert_eq!(probe.models[0].context_window, None);
     let seen = &up.requests()[0];
     assert_eq!(seen.path, "/v1/models");
     assert_eq!(seen.headers["authorization"], "Bearer sk-test");
@@ -896,8 +902,28 @@ async fn probe_reads_ollama_tags_without_auth() {
     let (_, p) = provider("local", "ollama", &up.url(""), false);
     let probe = sodabox_gateway::probe::probe(&p).await.unwrap();
     assert!(!probe.credential);
-    assert_eq!(probe.models, vec!["qwen3:0.6b"]);
+    assert_eq!(probe.models.len(), 1);
+    assert_eq!(probe.models[0].id, "qwen3:0.6b");
     assert_eq!(up.requests()[0].path, "/api/tags");
+}
+
+#[tokio::test]
+async fn probe_reports_the_metadata_a_row_carries() {
+    let up = Upstream::start(Reply::Body(
+        200,
+        "application/json",
+        "{\"data\":[{\"id\":\"big\",\"context_length\":200000,\"max_completion_tokens\":32768, \
+         \"reasoning\":true,\"input_modalities\":[\"text\",\"image\"], \
+         \"pricing\":{\"prompt\":\"0.000003\",\"completion\":\"0.000015\"}}]}",
+    ))
+    .await;
+    let (_, p) = provider("r", "openai", &up.url("/v1"), false);
+    let probe = sodabox_gateway::probe::probe(&p).await.unwrap();
+    let model = &probe.models[0];
+    assert_eq!(model.context_window, Some(200_000));
+    assert_eq!(model.max_tokens, Some(32_768));
+    assert!(model.reasoning && model.vision);
+    assert_eq!(model.price, Some((3.0, 15.0)));
 }
 
 #[tokio::test]

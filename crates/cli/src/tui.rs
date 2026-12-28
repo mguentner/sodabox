@@ -24,7 +24,10 @@
 //!   - **Gateway** — whether the gateway is on and reachable, and each alias
 //!     with its balance (`∞` while unlimited). `g` grants tokens to the
 //!     highlighted alias (a prompt in the footer), `m` switches it between
-//!     limited and unlimited.
+//!     limited and unlimited, `a` adds a new model assignment and `e`/Enter
+//!     edits the highlighted one: both open a modal listing every provider's
+//!     models, probed the way `soda provider test` does, segmented by
+//!     provider. `d` removes the highlighted alias.
 //!   - **Status**, as on the other tab.
 //!
 //! Quick-actions: the focused flow panel has a selectable cursor
@@ -70,9 +73,11 @@ use sodabox_common::blocklist::overridden_by;
 use sodabox_common::event::{DnsVerdict, Event, RefusalReason, Verdict};
 use sodabox_common::paths;
 use sodabox_common::policy::{
-    BlocklistEntry, DomainScope, GatewayConfig, ModelAlias, PolicyFile, QuotaMode, Rule, VmPolicy,
+    validate_alias, BlocklistEntry, DomainScope, GatewayConfig, ModelAlias, ModelChange,
+    PolicyFile, QuotaMode, Rule, VmPolicy,
 };
 use sodabox_common::protocol::{Request, Response};
+use sodabox_common::provider::{self, Provider};
 use sodabox_common::quota::{self, Balances, Entry, Ledger, Reason};
 use sodabox_common::request::{origin_label, PendingRequest};
 use sodabox_common::vm::VmMeta;
@@ -417,6 +422,117 @@ enum Tab {
 struct GrantPrompt {
     alias: String,
     input: String,
+}
+
+/// What opening the model picker (`a`/`e`/Enter on the Gateway panel) asks for:
+/// a fresh assignment, or re-pointing an existing alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelFetch {
+    Add,
+    Edit {
+        alias: String,
+        provider: String,
+        model: String,
+    },
+}
+
+/// One provider's probed model list, as `soda provider test` would report it:
+/// the models it offers, or why probing it failed.
+#[derive(Debug, Clone, PartialEq)]
+struct ProviderModels {
+    provider: String,
+    models: Vec<sodabox_gateway::probe::ProbedModel>,
+    error: Option<String>,
+}
+
+/// The model-assignment modal, open over the panels until confirmed or
+/// cancelled: first a provider-segmented list of every provider's models,
+/// then, for a new assignment only, the alias to give the chosen model.
+/// Editing re-points the highlighted alias, so it confirms straight from
+/// the list and keeps the alias (and its balance) as-is.
+struct ModelPicker {
+    fetch: ModelFetch,
+    providers: Vec<ProviderModels>,
+    /// Flat index into [`ModelPicker::items`] (provider headers don't count).
+    sel: Option<usize>,
+    stage: PickerStage,
+    /// The alias being entered (add) or re-pointed (edit).
+    alias: String,
+    /// Why the last confirm was turned down.
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerStage {
+    Choose,
+    Alias,
+}
+
+impl ModelPicker {
+    fn new(fetch: ModelFetch, providers: Vec<ProviderModels>) -> ModelPicker {
+        let alias = match &fetch {
+            ModelFetch::Edit { alias, .. } => alias.clone(),
+            ModelFetch::Add => String::new(),
+        };
+        let mut picker = ModelPicker {
+            fetch,
+            providers,
+            sel: None,
+            stage: PickerStage::Choose,
+            alias,
+            error: None,
+        };
+        // Start on the alias's current upstream, if it was probed.
+        picker.sel = match &picker.fetch {
+            ModelFetch::Edit {
+                provider, model, ..
+            } => picker
+                .items()
+                .iter()
+                .position(|(p, m)| p == provider && m == model),
+            ModelFetch::Add => (!picker.items().is_empty()).then_some(0),
+        };
+        picker
+    }
+
+    /// Every offered model, provider by provider, in display order.
+    fn items(&self) -> Vec<(String, String)> {
+        self.providers
+            .iter()
+            .flat_map(|p| {
+                p.models
+                    .iter()
+                    .map(move |m| (p.provider.clone(), m.id.clone()))
+            })
+            .collect()
+    }
+
+    /// The selected model, with its reported metadata.
+    fn selected_model(&self) -> Option<&sodabox_gateway::probe::ProbedModel> {
+        let (_, id) = self.selected()?;
+        self.providers
+            .iter()
+            .flat_map(|p| &p.models)
+            .find(|m| m.id == id)
+    }
+
+    fn move_sel(&mut self, delta: i32) {
+        let len = self.items().len();
+        if len == 0 {
+            self.sel = None;
+            return;
+        }
+        self.sel = Some(match self.sel {
+            None => 0,
+            Some(cur) => (cur as i32 + delta).clamp(0, len as i32 - 1) as usize,
+        });
+        self.error = None;
+    }
+
+    /// The selected provider and upstream model.
+    fn selected(&self) -> Option<(String, String)> {
+        self.sel.and_then(|i| self.items().get(i).cloned())
+    }
 }
 
 /// A destination the user chose to allow from a highlighted blocked row.
@@ -1162,6 +1278,16 @@ pub struct App {
     pending_grant: Option<(String, u64)>,
     /// A metering switch (alias, new mode) to apply after the select.
     pending_metering: Option<(String, QuotaMode)>,
+    /// Probe every provider's models and open the picker, after the select.
+    pending_model_fetch: Option<ModelFetch>,
+    /// The model-assignment modal, when open: it takes the keys and covers
+    /// the panels.
+    model_picker: Option<ModelPicker>,
+    /// A model assignment (alias, provider, upstream model) to apply after
+    /// the select.
+    pending_model: Option<(String, String, String)>,
+    /// An alias to remove after the select.
+    pending_remove_model: Option<String>,
     /// Show one row per destination on the flow panels (`u`) instead of the tail.
     unique: bool,
     policy: PolicyView,
@@ -1240,6 +1366,10 @@ impl App {
             prompt: None,
             pending_grant: None,
             pending_metering: None,
+            pending_model_fetch: None,
+            model_picker: None,
+            pending_model: None,
+            pending_remove_model: None,
             unique: false,
             policy,
             policy_dirty: false,
@@ -1995,6 +2125,97 @@ async fn apply_metering(
     }
 }
 
+/// Probe every provider for its model list, the way `soda provider test` does.
+/// A provider that fails to load or probe keeps its header with the reason, so
+/// one bad provider never hides the rest.
+async fn fetch_provider_models() -> Vec<ProviderModels> {
+    let mut out = Vec::new();
+    for name in provider::list().unwrap_or_default() {
+        let provider = match Provider::load(&name) {
+            Ok(p) => p,
+            Err(e) => {
+                out.push(ProviderModels {
+                    provider: name,
+                    models: Vec::new(),
+                    error: Some(e),
+                });
+                continue;
+            }
+        };
+        out.push(match sodabox_gateway::probe::probe(&provider).await {
+            Ok(probe) => ProviderModels {
+                provider: name,
+                models: probe.models,
+                error: None,
+            },
+            Err(e) => ProviderModels {
+                provider: name,
+                models: Vec::new(),
+                error: Some(e.to_string()),
+            },
+        });
+    }
+    out
+}
+
+/// Assign `alias` to `provider`/`model`: edit `policy.toml` and push it live,
+/// the same as `soda model add <alias> <provider>/<model>`. Re-pointing keeps
+/// the alias's other settings and its balance; a re-point to what it already
+/// points at writes nothing, but still pushes (as [`apply_allow`] does).
+async fn apply_model(
+    vm: &str,
+    alias: &str,
+    provider_name: &str,
+    model: &str,
+) -> anyhow::Result<(VmPolicy, String)> {
+    let _lock = PolicyFile::lock(vm)?;
+    let mut file = PolicyFile::load(vm).map_err(|e| anyhow::anyhow!("reading policy: {e}"))?;
+    let change = file
+        .set_model(alias, provider_name, model, None)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let target = format!("{provider_name}/{model}");
+    let policy = match change {
+        ModelChange::Added => {
+            let policy = save_bumped(vm, &mut file)?;
+            let version = policy.version;
+            push_policy(vm, &policy).await?;
+            return Ok((policy, format!("added {alias} -> {target} (v{version})")));
+        }
+        ModelChange::Repointed => {
+            let policy = save_bumped(vm, &mut file)?;
+            let version = policy.version;
+            push_policy(vm, &policy).await?;
+            return Ok((
+                policy,
+                format!("re-pointed {alias} -> {target} (its balance is kept) (v{version})"),
+            ));
+        }
+        ModelChange::Unchanged => file.policy().map_err(|e| anyhow::anyhow!(e))?,
+    };
+    push_policy(vm, &policy).await?;
+    Ok((policy, format!("{alias} already points at {target}")))
+}
+
+/// Remove a model alias: edit `policy.toml` and push it live, the same as
+/// `soda model rm`. Its ledger history is kept, as on the CLI.
+async fn apply_remove_model(vm: &str, alias: &str) -> anyhow::Result<(VmPolicy, String)> {
+    let _lock = PolicyFile::lock(vm)?;
+    let mut file = PolicyFile::load(vm).map_err(|e| anyhow::anyhow!("reading policy: {e}"))?;
+    if !file.remove_model(alias).map_err(|e| anyhow::anyhow!(e))? {
+        return Ok((
+            file.policy().map_err(|e| anyhow::anyhow!(e))?,
+            format!("no model alias '{alias}'"),
+        ));
+    }
+    let policy = save_bumped(vm, &mut file)?;
+    let version = policy.version;
+    push_policy(vm, &policy).await?;
+    Ok((
+        policy,
+        format!("removed {alias} (its quota history stays in the ledger) (v{version})"),
+    ))
+}
+
 /// The render loop. Ingests events as fast as they arrive, reads keyboard input
 /// off a blocking reader thread, and repaints on a fixed tick so bursts coalesce.
 async fn event_loop(
@@ -2176,6 +2397,43 @@ async fn event_loop(
             }
         }
 
+        // Model assignments (`a`/`e`/Enter on the Gateway panel): probe every
+        // provider and open the picker, then apply a confirmed assignment and
+        // refresh the panel from the policy the edit saved.
+        if let Some(fetch) = app.pending_model_fetch.take() {
+            app.model_picker = Some(ModelPicker::new(fetch, fetch_provider_models().await));
+        }
+        if let Some((alias, provider_name, model)) = app.pending_model.take() {
+            match apply_model(&app.vm, &alias, &provider_name, &model).await {
+                Ok((policy, text)) => {
+                    app.policy = PolicyView::from(policy);
+                    app.clamp_gateway_sel();
+                    app.notice = Some(Notice { text, error: false });
+                }
+                Err(e) => {
+                    app.notice = Some(Notice {
+                        text: e.to_string(),
+                        error: true,
+                    })
+                }
+            }
+        }
+        if let Some(alias) = app.pending_remove_model.take() {
+            match apply_remove_model(&app.vm, &alias).await {
+                Ok((policy, text)) => {
+                    app.policy = PolicyView::from(policy);
+                    app.clamp_gateway_sel();
+                    app.notice = Some(Notice { text, error: false });
+                }
+                Err(e) => {
+                    app.notice = Some(Notice {
+                        text: e.to_string(),
+                        error: true,
+                    })
+                }
+            }
+        }
+
         // Balances changed (a request finished, or a grant): re-fetch them.
         if app.quota_dirty && !app.disconnected && app.policy.gateway_used() {
             if let Some(q) = fetch_quota(&app.vm).await {
@@ -2239,10 +2497,15 @@ struct KeyPress {
 /// toggle the unique view of the flow panels (`u`). On the Egress/DNS panels
 /// `a`/Enter allows the highlighted blocked destination; on the Policy panel
 /// `d`/Enter revokes the highlighted rule or unblocks the highlighted entry; on the
-/// Gateway panel `g`/Enter grants tokens to the highlighted alias and `m` switches
-/// it between limited and unlimited. While the grant prompt, a popup or the unblock
-/// question is open, keys go to it instead.
+/// Gateway panel `g` grants tokens to the highlighted alias, `m` switches it
+/// between limited and unlimited, `a` adds a model assignment, `e`/Enter edits
+/// the highlighted one, and `d` removes it. While the grant prompt, the model
+/// picker, a popup or the unblock question is open, keys go to it instead.
 fn handle_key(app: &mut App, k: KeyPress) {
+    if app.model_picker.is_some() {
+        model_picker_key(app, k);
+        return;
+    }
     if app.prompt.is_some() {
         prompt_key(app, k);
         return;
@@ -2278,10 +2541,12 @@ fn handle_key(app: &mut App, k: KeyPress) {
             Focus::Requests => app.request_select(1),
             _ => app.select_newer(),
         },
-        // `a` allows (Egress/DNS/Requests); `d` denies (Requests), revokes or
-        // unblocks (Policy); `g` grants and `m` switches metering (Gateway); `n` cycles the
-        // pending-request notification mode (off|notification|bell|all).
-        // Enter is "act on the selection".
+        // `a` allows (Egress/DNS/Requests) or adds a model assignment (Gateway);
+        // `d` denies (Requests), revokes or unblocks (Policy), or removes a
+        // model assignment (Gateway); `g` grants and `m` switches metering
+        // (Gateway); `n` cycles the pending-request notification mode
+        // (off|notification|bell|all). Enter is "act on the selection": edit
+        // on the Gateway panel, the flow action elsewhere.
         KeyCode::Char('n') => {
             app.notify = app.notify.next();
             save_notify_to(&app.notify_path, app.notify);
@@ -2294,11 +2559,14 @@ fn handle_key(app: &mut App, k: KeyPress) {
         KeyCode::Char('a') if app.focus == Focus::Requests => request_approve(app),
         KeyCode::Char('d') if app.focus == Focus::Policy => request_policy_remove(app),
         KeyCode::Char('d') if app.focus == Focus::Requests => request_block(app),
+        KeyCode::Char('a') if app.focus == Focus::Gateway => request_add_model(app),
+        KeyCode::Char('d') if app.focus == Focus::Gateway => request_remove_model(app),
         KeyCode::Char('g') if app.focus == Focus::Gateway => open_grant_prompt(app),
+        KeyCode::Char('e') if app.focus == Focus::Gateway => request_edit_model(app),
         KeyCode::Char('m') if app.focus == Focus::Gateway => request_metering(app),
         KeyCode::Enter => match app.focus {
             Focus::Policy => request_policy_remove(app),
-            Focus::Gateway => open_grant_prompt(app),
+            Focus::Gateway => request_edit_model(app),
             Focus::Egress | Focus::Dns => request_allow(app),
             Focus::Requests => request_approve(app),
             Focus::Inference => {}
@@ -2419,6 +2687,117 @@ fn open_grant_prompt(app: &mut App) {
             });
             app.notice = None;
         }
+        Err(msg) => {
+            app.notice = Some(Notice {
+                text: msg.to_string(),
+                error: true,
+            })
+        }
+    }
+}
+
+/// Keys while the model picker is open: `↑`/`↓` (or `k`/`j`) move through the
+/// provider-segmented model list; Enter confirms the selection — straight to
+/// the apply for an edit, to the alias stage for an add — and Esc cancels,
+/// returning from the alias stage to the list. In the alias stage typing edits
+/// the alias, and Enter applies it once it validates.
+fn model_picker_key(app: &mut App, k: KeyPress) {
+    let Some(picker) = app.model_picker.as_mut() else {
+        return;
+    };
+    if picker.stage == PickerStage::Alias {
+        match k.code {
+            KeyCode::Esc => {
+                picker.stage = PickerStage::Choose;
+                picker.error = None;
+            }
+            KeyCode::Char('c') if k.mods.contains(KeyModifiers::CONTROL) => {
+                app.model_picker = None;
+            }
+            KeyCode::Backspace => {
+                picker.alias.pop();
+                picker.error = None;
+            }
+            KeyCode::Char(c)
+                if !c.is_whitespace() && !c.is_control() && picker.alias.len() < 128 =>
+            {
+                picker.alias.push(c);
+                picker.error = None;
+            }
+            KeyCode::Enter => match (validate_alias(&picker.alias), picker.selected()) {
+                (Ok(()), Some((provider, model))) => {
+                    app.pending_model = Some((picker.alias.clone(), provider, model));
+                    app.model_picker = None;
+                }
+                (Err(e), _) => picker.error = Some(e),
+                (_, None) => picker.error = Some("select a model first (↑/↓)".into()),
+            },
+            _ => {}
+        }
+        return;
+    }
+    match k.code {
+        KeyCode::Esc => app.model_picker = None,
+        KeyCode::Char('c') if k.mods.contains(KeyModifiers::CONTROL) => {
+            app.model_picker = None;
+        }
+        KeyCode::Up | KeyCode::Char('k') => picker.move_sel(-1),
+        KeyCode::Down | KeyCode::Char('j') => picker.move_sel(1),
+        KeyCode::Enter => match picker.selected() {
+            None => picker.error = Some("select a model first (↑/↓)".into()),
+            Some((provider, model)) => match &picker.fetch {
+                ModelFetch::Edit { alias, .. } => {
+                    app.pending_model = Some((alias.clone(), provider, model));
+                    app.model_picker = None;
+                }
+                ModelFetch::Add => {
+                    // The upstream name is the alias's natural default; the
+                    // user edits it in place before confirming.
+                    picker.alias = model;
+                    picker.stage = PickerStage::Alias;
+                    picker.error = None;
+                }
+            },
+        },
+        _ => {}
+    }
+}
+
+/// Queue probing every provider's models for a new assignment. A fetch (or an
+/// open picker) already in flight is left alone.
+fn request_add_model(app: &mut App) {
+    if app.pending_model_fetch.is_some() || app.model_picker.is_some() {
+        return;
+    }
+    app.pending_model_fetch = Some(ModelFetch::Add);
+}
+
+/// Queue probing every provider's models to re-point the highlighted alias.
+fn request_edit_model(app: &mut App) {
+    if app.pending_model_fetch.is_some() || app.model_picker.is_some() {
+        return;
+    }
+    match app.selected_alias() {
+        Ok(m) => {
+            app.pending_model_fetch = Some(ModelFetch::Edit {
+                alias: m.alias.clone(),
+                provider: m.provider.clone(),
+                model: m.model.clone(),
+            });
+        }
+        Err(msg) => {
+            app.notice = Some(Notice {
+                text: msg.to_string(),
+                error: true,
+            })
+        }
+    }
+}
+
+/// Queue removing the highlighted alias.
+fn request_remove_model(app: &mut App) {
+    match app.selected_alias() {
+        Ok(m) => app.pending_remove_model = Some(m.alias.clone()),
         Err(msg) => {
             app.notice = Some(Notice {
                 text: msg.to_string(),
@@ -2559,6 +2938,10 @@ fn draw(f: &mut Frame, app: &mut App) {
     }
     if let Some(entries) = &app.unblock_confirm {
         render_unblock_confirm(f, entries);
+        app.logo_place = None;
+    }
+    if let Some(picker) = &app.model_picker {
+        render_model_picker(f, picker);
         app.logo_place = None;
     }
     for cell in &mut f.buffer_mut().content {
@@ -2809,6 +3192,246 @@ fn render_block_popup(f: &mut Frame, popup: &BlockPopup) {
         hint,
     ));
     render_popup(f, title, Line::from(options), true, bottom);
+}
+
+/// The model-assignment modal (see [`ModelPicker`]): every provider's models
+/// under a header of its own, with the cursor on one model; for an add, a
+/// second stage edits the alias before the assignment applies.
+fn render_model_picker(f: &mut Frame, picker: &ModelPicker) {
+    let area = f.area();
+    let width = area.width.clamp(1, POPUP_WIDTH);
+    let dim = Style::default().fg(Color::DarkGray);
+    let hint = Style::default().fg(Color::DarkGray);
+
+    // One row per line: `None` for a provider header, `Some(flat index)` for a
+    // model — the cursor moves over models only, headers are just segmentation.
+    let mut rows: Vec<(Option<usize>, Line)> = Vec::new();
+    let mut flat = 0;
+    for p in &picker.providers {
+        let mut header = Line::from(vec![Span::styled(
+            format!(" {} ", p.provider),
+            Style::default().add_modifier(Modifier::BOLD),
+        )]);
+        if let Some(e) = &p.error {
+            header.spans.push(Span::styled(format!(" ({e})"), dim));
+        } else if p.models.is_empty() {
+            header.spans.push(Span::styled(" (no models offered)", dim));
+        }
+        rows.push((None, header));
+        for model in &p.models {
+            let current = matches!(
+                &picker.fetch,
+                ModelFetch::Edit { provider, model: current, .. }
+                    if provider == &p.provider && current == &model.id
+            );
+            let mut spans = vec![Span::raw(format!(
+                "   {}{}",
+                model.id,
+                if current { "  (current)" } else { "" }
+            ))];
+            let facts = model_facts(model, false);
+            if !facts.is_empty() {
+                spans.push(Span::styled(format!("  {}", facts.join("  ")), dim));
+            }
+            rows.push((
+                Some(flat),
+                if picker.sel == Some(flat) {
+                    Line::from(spans).style(Style::default().add_modifier(Modifier::REVERSED))
+                } else {
+                    Line::from(spans)
+                },
+            ));
+            flat += 1;
+        }
+    }
+
+    let title = match &picker.fetch {
+        ModelFetch::Add => " add model assignment ".to_string(),
+        ModelFetch::Edit { alias, .. } => format!(" edit {alias} "),
+    };
+    let block = Block::bordered()
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(title);
+    let inner_height = |height: u16| height.saturating_sub(3).max(1);
+
+    let (height, body) = if picker.stage == PickerStage::Alias {
+        let height = area.height.min(7);
+        let (provider, model) = picker.selected().unwrap_or_default();
+        let mut rows = vec![
+            Line::from(Span::styled(
+                format!(" {provider}/{model} "),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(vec![
+                Span::styled(" alias: ", dim),
+                Span::styled(
+                    format!("{}▏", picker.alias),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]),
+        ];
+        rows.push(match &picker.error {
+            Some(e) => Line::from(Span::styled(
+                format!(" {e}"),
+                Style::default().fg(Color::Red),
+            )),
+            None => Line::from(Span::styled(
+                " type alias · Enter confirm · Esc back (starts with balance 0; grant with g)",
+                hint,
+            )),
+        });
+        (height, rows)
+    } else {
+        let height = area.height.min((rows.len() as u16 + 5).max(6));
+        // One row for the hint and, when a model is selected, one for its
+        // reported facts — the detail line under the list.
+        let room =
+            inner_height(height).saturating_sub(picker.selected_model().is_some() as u16) as usize;
+        // Keep the selected model in view: scroll just enough, never past the
+        // last row.
+        let sel_row = picker
+            .sel
+            .and_then(|sel| rows.iter().position(|(at, _)| *at == Some(sel)));
+        let start = match sel_row {
+            Some(sel) if room > 0 && rows.len() > room => {
+                sel.saturating_sub(room - 1).min(rows.len() - room)
+            }
+            _ => 0,
+        };
+        let mut lines: Vec<Line> = rows
+            .iter()
+            .skip(start)
+            .take(room)
+            .map(|(_, line)| line.clone())
+            .collect();
+        if lines.len() < rows.len() {
+            if let Some(first) = rows.get(start).and_then(|(at, _)| *at) {
+                if let Some(last) = rows
+                    .iter()
+                    .skip(start)
+                    .take(room)
+                    .filter_map(|(at, _)| *at)
+                    .next_back()
+                {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "… models {}/{}–{} of {}",
+                            picker.items().len(),
+                            first + 1,
+                            last + 1,
+                            picker.items().len()
+                        ),
+                        dim,
+                    )));
+                }
+            }
+        }
+        if let Some(model) = picker.selected_model() {
+            let facts = model_facts(model, true);
+            if !facts.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!(" {}", facts.join(" · ")),
+                    dim,
+                )));
+            }
+        }
+        lines.push(match &picker.error {
+            Some(e) => Line::from(Span::styled(
+                format!(" {e}"),
+                Style::default().fg(Color::Red),
+            )),
+            None if picker.providers.is_empty() => Line::from(Span::styled(
+                format!(" no providers in {}", paths::providers_dir().display()),
+                hint,
+            )),
+            None => Line::from(Span::styled(
+                " ↑/↓ select · Enter confirm · Esc cancel",
+                hint,
+            )),
+        });
+        (height, lines)
+    };
+
+    let rect = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let inner = block.inner(rect);
+    f.render_widget(Clear, rect);
+    f.render_widget(block, rect);
+    f.render_widget(Paragraph::new(body).wrap(Wrap { trim: true }), inner);
+}
+
+/// The facts a list row reported, in the order a model browser shows them:
+/// context window, output cap, price, reasoning, vision, parameter size.
+/// `detail` spells the price with its unit (`$3/15 per M`); rows keep the
+/// compact `$3/15`. Empty when the row reported nothing.
+fn model_facts(model: &sodabox_gateway::probe::ProbedModel, detail: bool) -> Vec<String> {
+    let mut facts = Vec::new();
+    if let Some(n) = model.context_window.filter(|n| *n > 0) {
+        facts.push(format!("{} ctx", token_count(n)));
+    }
+    if let Some(n) = model.max_tokens.filter(|n| *n > 0) {
+        facts.push(format!("{} out", token_count(n)));
+    }
+    if let Some((input, output)) = model.price {
+        facts.push(format!(
+            "{}{}",
+            format_cost_pair(input, output),
+            if detail { " per M" } else { "" }
+        ));
+    }
+    if model.reasoning {
+        facts.push("reasoning".into());
+    }
+    if model.vision {
+        facts.push("vision".into());
+    }
+    if let Some(params) = &model.params {
+        facts.push(params.clone());
+    }
+    facts
+}
+
+/// A token count the way model browsers show it: `200k`, `1.5m`, `512`.
+fn token_count(n: u64) -> String {
+    fn trim1(v: f64) -> String {
+        let s = format!("{v:.1}");
+        s.strip_suffix(".0").map(str::to_string).unwrap_or(s)
+    }
+    let (s, unit) = if n < 1_000 {
+        (n.to_string(), "")
+    } else if n < 10_000 {
+        (trim1(n as f64 / 1_000.0), "k")
+    } else if n < 999_500 {
+        (format!("{}", n / 1_000), "k")
+    } else if n < 10_000_000 {
+        (trim1(n as f64 / 1_000_000.0), "m")
+    } else if n < 999_500_000 {
+        (format!("{}", n / 1_000_000), "m")
+    } else {
+        (format!("{}", n / 1_000_000_000), "b")
+    };
+    format!("{s}{unit}")
+}
+
+/// One per-million price leg: `3`, `0.25`, `12.5`; the whole pair is
+/// `$input/output` (e.g. `$3/15`).
+fn format_cost_leg(n: f64) -> String {
+    if n >= 100.0 {
+        format!("{}", n.round() as u64)
+    } else if n >= 10.0 {
+        format!("{:.1}", n)
+    } else {
+        let s = format!("{n:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn format_cost_pair(input: f64, output: f64) -> String {
+    format!("${}/{}", format_cost_leg(input), format_cost_leg(output))
 }
 
 /// The question whether the blocklist entries a new allow rule overrides should go.
@@ -3198,7 +3821,7 @@ fn footer(app: &App) -> Paragraph<'static> {
             Some(PolicyRow::Blocked(_)) => "d unblock  ",
             _ => "d revoke  ",
         },
-        Focus::Gateway => "g grant  m unlimited/limited  ",
+        Focus::Gateway => "a add  e/Enter edit  g grant  m unlimited/limited  d remove  ",
         Focus::Inference => "",
     };
     let view = if app.unique { "u all" } else { "u unique" };
@@ -5114,8 +5737,10 @@ mod tests {
         assert_eq!(a.pending_grant, Some(("big".into(), 2_000_000)));
         assert!(a.prompt.is_none());
 
-        // Esc cancels the prompt, not the TUI.
-        press(&mut a, KeyCode::Enter);
+        // Esc cancels the prompt, not the TUI. Enter now edits (see
+        // `entering_on_the_gateway_panel_edits_the_selected_alias`), so the
+        // prompt opens with `g` again.
+        press(&mut a, KeyCode::Char('g'));
         press(&mut a, KeyCode::Esc);
         assert!(a.prompt.is_none() && !a.should_quit);
     }
@@ -5137,6 +5762,230 @@ mod tests {
             a.pending_metering,
             Some(("free".into(), QuotaMode::Limited))
         );
+    }
+
+    fn picker_app() -> App {
+        let mut a = gateway_app();
+        a.show_tab(Tab::Inference);
+        a.focus = Focus::Gateway;
+        a
+    }
+
+    fn probed(id: &str) -> sodabox_gateway::probe::ProbedModel {
+        sodabox_gateway::probe::ProbedModel {
+            id: id.into(),
+            context_window: None,
+            max_tokens: None,
+            reasoning: false,
+            vision: false,
+            price: None,
+            params: None,
+        }
+    }
+
+    fn test_picker(fetch: ModelFetch) -> ModelPicker {
+        let mut glimmer = probed("unsloth/muse-glimmer-1.5-30b-strata");
+        glimmer.context_window = Some(131_072);
+        glimmer.max_tokens = Some(32_768);
+        glimmer.reasoning = true;
+        glimmer.vision = true;
+        glimmer.price = Some((0.4, 1.6));
+        let mut llama = probed("llama3.2:7b");
+        llama.params = Some("7B · Q4_K_M".into());
+        ModelPicker::new(
+            fetch,
+            vec![
+                ProviderModels {
+                    provider: "titan".into(),
+                    models: vec![glimmer, llama],
+                    error: None,
+                },
+                ProviderModels {
+                    provider: "mistral".into(),
+                    models: vec![probed("mistral-large-latest")],
+                    error: None,
+                },
+                ProviderModels {
+                    provider: "broken".into(),
+                    models: vec![],
+                    error: Some("unreachable: connection refused".into()),
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn gateway_keys_queue_model_assignment_work() {
+        let mut a = picker_app();
+        press(&mut a, KeyCode::Char('a'));
+        assert!(matches!(a.pending_model_fetch, Some(ModelFetch::Add)));
+        a.pending_model_fetch = None;
+
+        // `e` and Enter both edit the highlighted alias.
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Char('e'));
+        assert_eq!(
+            a.pending_model_fetch.take(),
+            Some(ModelFetch::Edit {
+                alias: "big".into(),
+                provider: "m".into(),
+                model: "large".into(),
+            })
+        );
+        press(&mut a, KeyCode::Enter);
+        assert!(matches!(
+            a.pending_model_fetch.take(),
+            Some(ModelFetch::Edit { alias, .. }) if alias == "big"
+        ));
+
+        // Nothing selected: editing is declined with a notice, not a fetch.
+        a.gateway_sel = None;
+        press(&mut a, KeyCode::Char('e'));
+        assert!(a.pending_model_fetch.is_none());
+        assert!(a.notice.as_ref().is_some_and(|n| n.error));
+
+        // `d` removes the highlighted alias.
+        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Char('d'));
+        assert_eq!(a.pending_remove_model.take().as_deref(), Some("big"));
+    }
+
+    #[test]
+    fn the_picker_segments_by_provider_and_preselects_the_current_upstream() {
+        let edit = test_picker(ModelFetch::Edit {
+            alias: "big".into(),
+            provider: "mistral".into(),
+            model: "mistral-large-latest".into(),
+        });
+        assert_eq!(
+            edit.sel,
+            Some(2),
+            "the current upstream, past titan's models"
+        );
+        assert_eq!(
+            edit.selected(),
+            Some(("mistral".into(), "mistral-large-latest".into()))
+        );
+        assert_eq!(
+            test_picker(ModelFetch::Add).sel,
+            Some(0),
+            "an add starts on the first offered model"
+        );
+        // The failed provider contributes no selectable rows.
+        assert_eq!(edit.items().len(), 3);
+    }
+
+    #[test]
+    fn the_picker_confirms_an_edit_straight_from_the_list() {
+        let mut a = picker_app();
+        a.model_picker = Some(test_picker(ModelFetch::Edit {
+            alias: "big".into(),
+            provider: "m".into(),
+            model: "large".into(),
+        }));
+        // Its current upstream isn't offered, so pick the first model.
+        a.model_picker.as_mut().unwrap().sel = Some(0);
+        press(&mut a, KeyCode::Enter);
+        assert!(a.model_picker.is_none());
+        assert_eq!(
+            a.pending_model.take(),
+            Some((
+                "big".into(),
+                "titan".into(),
+                "unsloth/muse-glimmer-1.5-30b-strata".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_picker_asks_for_an_alias_for_a_new_assignment() {
+        let mut a = picker_app();
+        a.model_picker = Some(test_picker(ModelFetch::Add));
+        press(&mut a, KeyCode::Down);
+        assert_eq!(
+            a.model_picker.as_ref().unwrap().selected(),
+            Some(("titan".into(), "llama3.2:7b".into()))
+        );
+        press(&mut a, KeyCode::Enter);
+        let picker = a.model_picker.as_ref().unwrap();
+        assert_eq!(picker.stage, PickerStage::Alias);
+        assert_eq!(
+            picker.alias, "llama3.2:7b",
+            "the upstream name is the default"
+        );
+
+        // Esc returns to the list without queueing anything.
+        press(&mut a, KeyCode::Esc);
+        assert!(a.pending_model.is_none());
+        assert_eq!(a.model_picker.as_ref().unwrap().stage, PickerStage::Choose);
+
+        // Back to the alias stage and confirm as-is: the example assignment.
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Enter);
+        assert!(a.model_picker.is_none());
+        assert_eq!(
+            a.pending_model.take(),
+            Some(("llama3.2:7b".into(), "titan".into(), "llama3.2:7b".into(),))
+        );
+
+        // An invalid alias is refused in place, then fixed by editing.
+        a.model_picker = Some(test_picker(ModelFetch::Add));
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char(' '));
+        for _ in 0..40 {
+            press(&mut a, KeyCode::Backspace);
+        }
+        press(&mut a, KeyCode::Enter);
+        assert!(
+            a.model_picker.is_some() && a.pending_model.is_none(),
+            "an empty alias must not apply"
+        );
+        for c in "glimmer".chars() {
+            press(&mut a, KeyCode::Char(c));
+        }
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(
+            a.pending_model.take(),
+            Some((
+                "glimmer".into(),
+                "titan".into(),
+                "unsloth/muse-glimmer-1.5-30b-strata".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_model_picker_holds_the_keys_and_renders_its_segments() {
+        let mut a = picker_app();
+        a.model_picker = Some(test_picker(ModelFetch::Add));
+        for code in [KeyCode::Char('q'), KeyCode::Char('2'), KeyCode::Char('1')] {
+            press(&mut a, code);
+        }
+        assert!(a.model_picker.is_some() && !a.should_quit && a.tab == Tab::Inference);
+
+        let text = screen(&mut a);
+        assert!(text.contains("titan") && text.contains("mistral"), "{text}");
+        assert!(
+            text.contains("unsloth/muse-glimmer-1.5-30b-strata"),
+            "{text}"
+        );
+        // Reported metadata: compact facts on the row, the spelled-out
+        // detail line for the selected model, parameter size for Ollama's.
+        assert!(
+            text.contains("131k ctx") && text.contains("$0.4/1.6"),
+            "{text}"
+        );
+        assert!(
+            text.contains("131k ctx · 32k out · $0.4/1.6 per M · reasoning · vision"),
+            "{text}"
+        );
+        assert!(text.contains("7B · Q4_K_M"), "{text}");
+        assert!(
+            text.contains("broken") && text.contains("connection refused"),
+            "{text}"
+        );
+        press(&mut a, KeyCode::Esc);
+        assert!(a.model_picker.is_none() && !a.should_quit);
     }
 
     #[test]
