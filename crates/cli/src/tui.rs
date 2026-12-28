@@ -1637,9 +1637,9 @@ pub fn run(vm: &str) -> anyhow::Result<()> {
 
         let client = match ControlClient::connect(vm).await {
             Ok(c) => c,
-            Err(e) => anyhow::bail!(
-                "cannot connect to '{vm}' — is it running? (`soda start {vm} --net`): {e}"
-            ),
+            Err(e) => {
+                anyhow::bail!("cannot connect to '{vm}' — is it running? (`soda start {vm}`): {e}")
+            }
         };
         let (ack, stream) = client.subscribe().await?;
         match ack {

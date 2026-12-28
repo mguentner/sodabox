@@ -229,7 +229,7 @@ in
         sb("model add qwen-oa ollama-openai/qwen3:0.6b --initial-quota 100k")
         sb("model add tiny ollama/qwen3:0.6b --initial-quota 1")
         sb("model add qwen-llama llama/qwen3-0.6b --initial-quota 100k")
-        machine.succeed(f"sb start {VM} --net >/tmp/start.log 2>&1")
+        machine.succeed(f"sb start {VM} >/tmp/start.log 2>&1")
         machine.wait_until_succeeds(f"sb ssh {VM} -- true", timeout=900)
 
     with subtest("the guest resolves the gateway and sees only its aliases"):

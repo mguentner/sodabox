@@ -31,7 +31,7 @@
 //!
 //! The pure wiring ([`LaunchPlan::wire`]) and the control handler
 //! ([`SupervisorState`]) are unit-tested here; the fork/live path needs a real
-//! userns + KVM + passt + nft and is exercised by `soda start --net` on a host.
+//! userns + KVM + passt + nft and is exercised by `soda start` on a host.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};

@@ -152,7 +152,7 @@ when stopped. They will only take more storage while running.
 ### Starting a VM
 
 ```
-$ soda start examplevm --net
+$ soda start examplevm
 starting VM 'examplevm' in the background…
   …still starting (building the guest can take a while on first run)
 VM 'examplevm' is up (supervisor pid 81227, 21s).

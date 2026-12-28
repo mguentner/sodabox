@@ -160,7 +160,7 @@ impl SshEndpoint {
             io::ErrorKind::NotFound => io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
-                    "no SSH endpoint for VM '{vm}' at {} — start it with networking first (`soda start {vm} --net --foreground`)",
+                    "no SSH endpoint for VM '{vm}' at {} — start it with networking first (`soda start {vm} --foreground`)",
                     path.display()
                 ),
             ),

@@ -77,7 +77,7 @@ in
     def start(vm):
         # Detached start; its own output goes to a file so the backgrounded
         # supervisor never holds the test driver's pipe open.
-        machine.succeed(f"sb start {vm} --net >/tmp/start-{vm}.log 2>&1")
+        machine.succeed(f"sb start {vm} >/tmp/start-{vm}.log 2>&1")
         machine.wait_until_succeeds(f"sb ssh {vm} -- true", timeout=900)
 
     def stop(vm):

@@ -34,7 +34,7 @@ pub(crate) fn require_tool_key(name: &str) -> anyhow::Result<()> {
     let key = tool_key_path();
     if !key.exists() {
         anyhow::bail!(
-            "tool SSH key {} is missing — start the VM once so it is generated (`soda start {name} --net --foreground`)",
+            "tool SSH key {} is missing — start the VM once so it is generated (`soda start {name} --foreground`)",
             key.display()
         );
     }

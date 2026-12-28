@@ -66,9 +66,9 @@ enum Cmd {
         // stay attached
         #[arg(long)]
         foreground: bool,
-        /// bring up the policy-enforced network stack
+        /// skip the policy-enforced network stack (foreground-only debug boot)
         #[arg(long)]
-        net: bool,
+        no_net: bool,
     },
     /// ssh into a running VM
     Ssh {
@@ -383,8 +383,8 @@ fn main() -> anyhow::Result<()> {
         Cmd::Start {
             name,
             foreground,
-            net,
-        } => start(&name, foreground, net),
+            no_net,
+        } => start(&name, foreground, no_net),
         Cmd::Ssh {
             name,
             user,
@@ -679,16 +679,17 @@ fn create(
 }
 
 /// `soda start` — build the guest via mkGuest (ADR-0012) and boot it with
-/// cloud-hypervisor. This first cut runs in the foreground with no
-/// networking; the netns owner + passt and backgrounding come
-/// next.
-fn start(name: &str, foreground: bool, net: bool) -> anyhow::Result<()> {
+/// cloud-hypervisor. By default the full networked supervisor stack runs
+/// detached in the background (ADR-0007); `--foreground` attaches instead.
+/// `--no-net` selects the foreground-only no-network debug boot.
+fn start(name: &str, foreground: bool, no_net: bool) -> anyhow::Result<()> {
     use sodabox_common::{paths, storage, vm::VmMeta};
 
-    // Networked start: the full supervisor orchestration (netns + passt + filter
-    // proxy + DNS resolver + control socket), fail-closed. It forks and unshares,
-    // so it must run before any tokio runtime — hand off directly (no runtime here).
-    if net {
+    // Networked start (default): the full supervisor orchestration (netns +
+    // passt + filter proxy + DNS resolver + control socket), fail-closed. It
+    // forks and unshares, so it must run before any tokio runtime — hand off
+    // directly (no runtime here).
+    if !no_net {
         if foreground {
             return sodabox_supervisor::supervise::run(name);
         }
@@ -698,9 +699,9 @@ fn start(name: &str, foreground: bool, net: bool) -> anyhow::Result<()> {
     if !foreground {
         // The no-network boot is a foreground-only debug path: it has no control
         // socket, so a detached run could be neither monitored nor stopped. The
-        // networked stack (`--net`) is the one that backgrounds.
+        // networked start (default) is the one that backgrounds.
         anyhow::bail!(
-            "no-network start is foreground-only (debug); re-run with --foreground, or use --net for a backgrounded VM"
+            "no-network start is foreground-only (debug); re-run with --foreground, or drop --no-net for a backgrounded VM"
         );
     }
 
@@ -1575,6 +1576,29 @@ mod tests {
         assert!(parse(&["--ports", "80,443", "--proto", "tcp"]).is_ok());
         assert!(parse(&["--proto", "udp", "--exact"]).is_ok());
         assert!(parse(&["--proto", "icmp"]).is_err());
+    }
+
+    #[test]
+    fn start_defaults_to_networked_background() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from(["soda", "start", "examplevm"].iter().chain(args));
+        let flags = |cli: Cli| match cli.cmd {
+            Cmd::Start {
+                foreground, no_net, ..
+            } => (foreground, no_net),
+            _ => panic!("expected a start command"),
+        };
+        // Bare `soda start <vm>`: networked, detached.
+        assert_eq!(flags(parse(&[]).unwrap()), (false, false));
+        // --foreground keeps networking, attaches.
+        assert_eq!(flags(parse(&["--foreground"]).unwrap()), (true, false));
+        // --no-net is the debug boot and pairs with --foreground.
+        assert_eq!(
+            flags(parse(&["--no-net", "--foreground"]).unwrap()),
+            (true, true)
+        );
+        // The old opt-in flag is gone.
+        assert!(parse(&["--net"]).is_err());
     }
 
     #[test]
