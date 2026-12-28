@@ -88,6 +88,10 @@ const MAX_VIA_CHARS: usize = 32;
 const POPUP_WIDTH: u16 = 88;
 /// The longest port list the allow popup takes.
 const MAX_PORT_FIELD: usize = 64;
+/// Frames between one-char steps of the selected Gateway row's horizontal
+/// scroll (see [`render_gateway_panel`]): the render loop ticks every
+/// 100 ms, so a cell advances one char per 300 ms.
+const GATEWAY_SCROLL_EVERY: u16 = 3;
 
 /// The sodabox logo (`assets/logo_120x256.png`), embedded for the Status
 /// panel: transmitted over the kitty graphics protocol and placed over the
@@ -1146,6 +1150,12 @@ pub struct App {
     quota_dirty: bool,
     /// Cursor into `policy.models` on the Gateway panel.
     gateway_sel: Option<usize>,
+    /// Horizontal scroll offset, in chars, into the selected Gateway row's
+    /// overflowing cells. Advances on a slow tick while the row is selected
+    /// and focused (see [`render_gateway_panel`]); reset on every move.
+    gateway_scroll: usize,
+    /// Frames since the last step of [`App::gateway_scroll`].
+    gateway_scroll_tick: u16,
     /// An open grant prompt; while it is, keys go to it.
     prompt: Option<GrantPrompt>,
     /// A grant (alias, tokens) to apply after the select.
@@ -1225,6 +1235,8 @@ impl App {
             quota: Balances::new(),
             quota_dirty: true,
             gateway_sel: None,
+            gateway_scroll: 0,
+            gateway_scroll_tick: 0,
             prompt: None,
             pending_grant: None,
             pending_metering: None,
@@ -1498,21 +1510,32 @@ impl App {
     /// move from no selection lands on the first alias.
     fn gateway_select(&mut self, delta: i32) {
         let len = self.policy.models.len();
-        self.gateway_sel = match (len, self.gateway_sel) {
+        let next = match (len, self.gateway_sel) {
             (0, _) => None,
             (_, None) => Some(0),
             (_, Some(cur)) => Some((cur as i32 + delta).clamp(0, len as i32 - 1) as usize),
         };
+        if next != self.gateway_sel {
+            self.gateway_sel = next;
+            // A new row starts its scroll from the left edge.
+            self.gateway_scroll = 0;
+            self.gateway_scroll_tick = 0;
+        }
     }
 
     /// Keep the Gateway cursor valid after the alias list changes.
     fn clamp_gateway_sel(&mut self) {
         let len = self.policy.models.len();
-        self.gateway_sel = match self.gateway_sel {
+        let next = match self.gateway_sel {
             _ if len == 0 => None,
             Some(i) => Some(i.min(len - 1)),
             None => None,
         };
+        if next != self.gateway_sel {
+            self.gateway_sel = next;
+            self.gateway_scroll = 0;
+            self.gateway_scroll_tick = 0;
+        }
     }
 
     /// The alias under the Gateway-panel cursor.
@@ -3186,10 +3209,84 @@ fn footer(app: &App) -> Paragraph<'static> {
     Paragraph::new(Line::from(spans))
 }
 
+/// The fixed column widths of the Gateway table — `(alias, balance, used,
+/// upstream)` — derived from the panel's inner `width` alone, never from the
+/// content: a long alias, balance or upstream cannot push the other columns
+/// around. The four widths plus the three gaps between them always sum to
+/// `width` (a panel too narrow for the numeric columns shows the alias only).
+fn gateway_layout(width: usize) -> (usize, usize, usize, usize) {
+    const GAPS: usize = 4; // one after alias, one after balance, two after used
+    if width < 12 {
+        return (width, 0, 0, 0);
+    }
+    let num_w = if width >= 40 {
+        9
+    } else if width >= 24 {
+        7
+    } else {
+        4
+    };
+    let rest = width.saturating_sub(2 * num_w + GAPS);
+    // The alias takes two fifths of what's left, capped at 24 as before;
+    // the upstream takes the remainder.
+    let alias_w = if rest == 0 {
+        0
+    } else {
+        ((rest * 2) / 5)
+            .clamp(1, rest.saturating_sub(1).max(1))
+            .min(24)
+    };
+    (alias_w, num_w, num_w, rest.saturating_sub(alias_w))
+}
+
+/// One Gateway cell fitted to exactly `width` chars, so a column never grows
+/// with its content. A value that fits is padded (`right` for the numeric
+/// columns); one that doesn't is cut with a trailing `…`, unless `scroll`
+/// shifts the window into it — the selected row's overflowing cells scroll,
+/// other rows pass `scroll = 0` and stay put. The window clamps to the
+/// value's end, so a large `scroll` shows the tail rather than blanks.
+fn gateway_cell(text: &str, width: usize, scroll: usize, right: bool) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        let s: String = chars.into_iter().collect();
+        return if right {
+            format!("{s:>width$}", width = width)
+        } else {
+            format!("{s:<width$}", width = width)
+        };
+    }
+    if scroll == 0 {
+        let mut s: String = chars[..width - 1].iter().collect();
+        s.push('…');
+        return s;
+    }
+    let start = scroll.min(chars.len().saturating_sub(width));
+    let window: String = chars[start..(start + width).min(chars.len())]
+        .iter()
+        .collect();
+    if right {
+        format!("{window:>width$}", width = width)
+    } else {
+        format!("{window:<width$}", width = width)
+    }
+}
+
+/// How far a cell's window can scroll: its overflow, in chars.
+fn gateway_overflow(text: &str, width: usize) -> usize {
+    text.chars().count().saturating_sub(width)
+}
+
 /// Gateway panel: whether the gateway is on and reachable, then one row per
 /// alias with its upstream and balance (`∞` while unlimited, red once used
-/// up). When focused, the cursor row is highlighted.
-fn render_gateway_panel(f: &mut Frame, area: Rect, app: &App) {
+/// up). Column widths are fixed by the panel size ([`gateway_layout`]) and
+/// every cell is fitted to its column ([`gateway_cell`]); the focused
+/// cursor row is highlighted and its overflowing cells scroll slowly so
+/// they stay readable, while the row window keeps the cursor in view.
+/// Takes `app` mutably to advance that scroll.
+fn render_gateway_panel(f: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.focus == Focus::Gateway;
     let border = if focused {
         Color::Yellow
@@ -3235,34 +3332,97 @@ fn render_gateway_panel(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(" · access ", dim),
         flag(access, "granted", "not granted"),
     ])];
-    // The alias column is as wide as the longest alias, so the upstream
-    // still fits in a narrow panel.
-    let w = app
-        .policy
-        .models
-        .iter()
-        .map(|m| m.alias.chars().count())
-        .max()
-        .unwrap_or(0)
-        .clamp(5, 24);
-    lines.push(Line::from(Span::styled(
-        format!("{:<w$} {:>9} {:>9}  upstream", "alias", "balance", "used"),
-        dim,
-    )));
-    for (idx, m) in app.policy.models.iter().enumerate() {
+    let inner = block.inner(area);
+    let (alias_w, balance_w, used_w, upstream_w) = gateway_layout(inner.width as usize);
+    lines.push(Line::from(vec![
+        Span::styled(gateway_cell("alias", alias_w, 0, false), dim),
+        Span::raw(" "),
+        Span::styled(gateway_cell("balance", balance_w, 0, true), dim),
+        Span::raw(" "),
+        Span::styled(gateway_cell("used", used_w, 0, true), dim),
+        Span::raw("  "),
+        Span::styled(gateway_cell("upstream", upstream_w, 0, false), dim),
+    ]));
+
+    // The selected row's scroll: advance one char every
+    // [`GATEWAY_SCROLL_EVERY`] frames, wrapping at the furthest window. Only
+    // while focused and selected; anything else starts from the left edge.
+    let selected = focused.then_some(app.gateway_sel).flatten();
+    let scroll = match selected.and_then(|idx| app.policy.models.get(idx)) {
+        Some(m) => {
+            let overflow = gateway_overflow(&m.alias, alias_w)
+                .max(gateway_overflow(&app.balance_label(m), balance_w))
+                .max(gateway_overflow(
+                    &app.quota
+                        .get(&m.alias)
+                        .map_or(0, |b| b.used + b.unmetered)
+                        .to_string(),
+                    used_w,
+                ))
+                .max(gateway_overflow(
+                    &format!("{}/{}", m.provider, m.model),
+                    upstream_w,
+                ));
+            if overflow == 0 {
+                app.gateway_scroll = 0;
+                app.gateway_scroll_tick = 0;
+                0
+            } else {
+                app.gateway_scroll_tick = app.gateway_scroll_tick.saturating_add(1);
+                if app.gateway_scroll_tick >= GATEWAY_SCROLL_EVERY {
+                    app.gateway_scroll_tick = 0;
+                    app.gateway_scroll = if app.gateway_scroll >= overflow {
+                        0
+                    } else {
+                        app.gateway_scroll + 1
+                    };
+                }
+                app.gateway_scroll
+            }
+        }
+        None => {
+            app.gateway_scroll = 0;
+            app.gateway_scroll_tick = 0;
+            0
+        }
+    };
+
+    // Rows below the status and header lines; the window keeps the cursor
+    // in view, from the top when nothing is selected.
+    let room = inner.height.saturating_sub(2) as usize;
+    let start = match (selected, room) {
+        (Some(sel), _) if room > 0 && app.policy.models.len() > room => sel
+            .saturating_sub(room - 1)
+            .min(app.policy.models.len() - room),
+        _ => 0,
+    };
+    for (idx, m) in app.policy.models.iter().enumerate().skip(start).take(room) {
         let used = app.quota.get(&m.alias).map_or(0, |b| b.used + b.unmetered);
         let balance = app.balance_label(m);
         let empty = app.policy.is_metered(&m.alias) && balance.parse::<i64>().is_ok_and(|b| b <= 0);
+        // Only the selected row scrolls; every other row truncates in place.
+        let cell_scroll = if Some(idx) == selected { scroll } else { 0 };
         let mut line = Line::from(vec![
-            Span::raw(format!("{:<w$} ", m.alias)),
+            Span::raw(gateway_cell(&m.alias, alias_w, cell_scroll, false)),
+            Span::raw(" "),
             Span::styled(
-                format!("{balance:>9}"),
+                gateway_cell(&balance, balance_w, cell_scroll, true),
                 Style::default().fg(if empty { Color::Red } else { Color::Cyan }),
             ),
-            Span::raw(format!(" {used:>9}  ")),
-            Span::styled(format!("{}/{}", m.provider, m.model), dim),
+            Span::raw(" "),
+            Span::raw(gateway_cell(&used.to_string(), used_w, cell_scroll, true)),
+            Span::raw("  "),
+            Span::styled(
+                gateway_cell(
+                    &format!("{}/{}", m.provider, m.model),
+                    upstream_w,
+                    cell_scroll,
+                    false,
+                ),
+                dim,
+            ),
         ]);
-        if focused && app.gateway_sel == Some(idx) {
+        if Some(idx) == selected {
             line = line.style(Style::default().add_modifier(Modifier::REVERSED));
         }
         lines.push(line);
@@ -4997,6 +5157,130 @@ mod tests {
             },
         );
         assert_eq!(a.balance_label(&big), "-20");
+    }
+
+    #[test]
+    fn gateway_layout_is_fixed_by_width_alone() {
+        assert_eq!(gateway_layout(52), (12, 9, 9, 18));
+        assert_eq!(gateway_layout(40), (7, 9, 9, 11));
+        assert_eq!(gateway_layout(12), (0, 4, 4, 0));
+        assert_eq!(gateway_layout(8), (8, 0, 0, 0));
+        for w in [14usize, 24, 31, 32, 39, 52, 80, 120] {
+            let (alias, balance, used, upstream) = gateway_layout(w);
+            assert_eq!(
+                alias + balance + used + upstream + 4,
+                w,
+                "columns and gaps fill the panel at width {w}"
+            );
+            assert!((1..=24).contains(&alias) && upstream >= 1, "width {w}");
+            assert!(matches!(balance, 4 | 7 | 9) && balance == used, "width {w}");
+        }
+    }
+
+    #[test]
+    fn gateway_cells_fit_their_fixed_width() {
+        // Short values pad to the column, right-aligned for the numerics.
+        assert_eq!(gateway_cell("big", 12, 0, false), "big         ");
+        assert_eq!(gateway_cell("500", 9, 0, true), "      500");
+        assert_eq!(gateway_cell("∞", 9, 0, true), "        ∞");
+        // Overlong values cut with `…`, never growing the column.
+        assert_eq!(
+            gateway_cell("abcdefghijklmnopqrstuvwxyz", 12, 0, false),
+            "abcdefghijk…"
+        );
+        assert_eq!(gateway_cell("1234567890", 9, 0, true), "12345678…");
+        // Scrolling shifts the window; past the end it clamps to the tail.
+        assert_eq!(
+            gateway_cell("abcdefghijklmnopqrstuvwxyz", 12, 5, false),
+            "fghijklmnopq"
+        );
+        assert_eq!(gateway_cell("123456789012", 9, 3, true), "456789012");
+        assert_eq!(
+            gateway_cell("abcdefghijklmnopqrstuvwxyz", 12, 100, false),
+            "opqrstuvwxyz"
+        );
+        // Degenerate widths don't panic.
+        assert_eq!(gateway_cell("abc", 0, 0, false), "");
+        assert_eq!(gateway_cell("abc", 1, 0, false), "…");
+    }
+
+    /// A long alias, balance, used and upstream keep the header (and hence
+    /// every column) exactly where the short-alias app puts it.
+    #[test]
+    fn gateway_columns_do_not_move_with_content() {
+        let header_of = |a: &mut App| {
+            a.show_tab(Tab::Inference);
+            a.focus = Focus::Gateway;
+            a.gateway_select(1);
+            screen(a)
+                .lines()
+                .find(|l| l.contains("balance"))
+                .unwrap()
+                .to_string()
+        };
+        let short = header_of(&mut gateway_app());
+
+        let mut long = gateway_app();
+        long.policy.models[0].alias = "a-very-long-alias-name-that-overflows".into();
+        long.policy.models[0].provider = "some-provider".into();
+        long.policy.models[0].model = "some-extremely-long-model-name".into();
+        long.quota.insert(
+            "a-very-long-alias-name-that-overflows".into(),
+            sodabox_common::quota::Balance {
+                balance: 123_456_789_012,
+                initialized: true,
+                granted: 123_456_789_012,
+                used: 9_876_543_210,
+                unmetered: 0,
+            },
+        );
+        long.show_tab(Tab::Inference);
+        long.focus = Focus::Gateway;
+        long.gateway_select(1);
+        let long_screen = screen(&mut long);
+        let long_header = long_screen
+            .lines()
+            .find(|l| l.contains("balance"))
+            .unwrap()
+            .to_string();
+        assert_eq!(short, long_header, "header moves with content");
+        assert_eq!(
+            short.find("balance"),
+            long_header.find("balance"),
+            "balance column moved"
+        );
+        // The overlong row truncates inside its column instead of pushing
+        // the numerics right: its first cell is cut with `…`.
+        assert!(
+            long_screen.contains("a-very-long…"),
+            "long alias not fitted:\n{long_screen}"
+        );
+    }
+
+    /// The selected row's overflowing cells scroll one char every
+    /// [`GATEWAY_SCROLL_EVERY`] frames; the unselected row stays put.
+    #[test]
+    fn gateway_selected_row_scrolls_its_overflowing_cells() {
+        let mut a = gateway_app();
+        a.policy.models[0].alias = "abcdefghijklmnopqrstuvwxyz0123456789".into();
+        a.show_tab(Tab::Inference);
+        a.focus = Focus::Gateway;
+        a.gateway_select(1); // first alias, selected
+
+        let first = screen(&mut a);
+        assert!(first.contains("abcdefghijk…"), "{first}");
+        // Three frames: one scroll step — the window slides, no `…`.
+        let _ = screen(&mut a);
+        let stepped = screen(&mut a);
+        assert!(stepped.contains("bcdefghijklm"), "{stepped}");
+        assert!(!stepped.contains("abcdefghijk"), "{stepped}");
+        // Three more frames: another step.
+        let _ = screen(&mut a);
+        let _ = screen(&mut a);
+        let again = screen(&mut a);
+        assert!(again.contains("cdefghijklmn"), "{again}");
+        // The other row is never scrolled.
+        assert!(again.contains("free"), "{again}");
     }
 
     /// Draw `a` into an in-memory terminal and return the screen as text.
