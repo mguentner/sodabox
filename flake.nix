@@ -52,6 +52,11 @@
       #   nixpkgs.overlays = [ sodabox.overlays.default ];
       overlays.default = import ./nix/overlay.nix;
 
+      nixosModules = {
+        "user-service" = import ./nix/user-service.nix;
+        default = import ./nix/user-service.nix;
+      };
+
       apps = forAllSystems (
         system: pkgs: rec {
           sodabox = {
@@ -142,6 +147,12 @@
           # (nix/tests/ollama-model.nix).
           inference-gateway = pkgs.testers.runNixOSTest (
             import ./nix/tests/inference-gateway.nix {
+              inherit nixpkgs;
+              sodabox = self.packages.x86_64-linux.sodabox;
+            }
+          );
+          user-service = pkgs.testers.runNixOSTest (
+            import ./nix/tests/user-service.nix {
               inherit nixpkgs;
               sodabox = self.packages.x86_64-linux.sodabox;
             }

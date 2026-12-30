@@ -453,6 +453,33 @@ To work on `main`, do `git checkout -b main host/main`.
 When you commit inside the VM, fetch new commits into the host using `git fetch examplevm`. You can
 then review these commits (e.g. `git show examplevm/main`) and merge / cherry-pick them.
 
+### User Service
+
+Should you need long running instances that also start on boot, you can use the supplied module
+to create corresponding systemd user services.
+
+```nix
+  imports = [
+    inputs.sodabox.nixosModules.user-service
+  ];
+  sodabox.assistant = {
+    enable = true;
+    user = "alice";
+    cpus = 2;
+    mem = "2G";
+    disk = "20G";
+    persist = "full";
+  };
+```
+
+As the user `alice`, you can then control VM `assistant` also using systemd:
+
+```
+systemctl --user start sodabox-assistant
+```
+
+All other features like `soda tui assistant` continue to work!
+
 ## Influences
 
 - https://github.com/finbarr/yolobox
