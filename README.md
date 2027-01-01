@@ -149,6 +149,17 @@ you to keep config files and application state but throw away all other state.
 This makes it possible to create more VMs as each only takes max. ~ 1 GiB of storage
 when stopped. They will only take more storage while running.
 
+If `--persist full` is used `/var/work` is persisted. If you need more than that, add
+a section like to the guest configuration.
+
+```nix
+  fileSystems."/var/lib/service" = {
+    device = "/persistent/service";
+    fsType = "none";
+    options = [ "bind" "nofail" ];
+  };
+```
+
 ### Starting a VM
 
 ```
